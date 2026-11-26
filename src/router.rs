@@ -1,6 +1,7 @@
 use crate::dns;
 use crate::fakeip::{self, FakeIpPool};
 use crate::policy::Policy;
+use crate::ssh;
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket, udp::UdpMsg};
 use serde_json::json;
@@ -80,6 +81,9 @@ struct Shared {
     client: String,
     policy: Policy,
     pool: Mutex<FakeIpPool>,
+    ssh_host_key: russh::keys::PrivateKey,
+    /// Login key per `policy.ssh` rule, loaded once at startup; None means ssh-agent.
+    ssh_keys: Vec<Option<Arc<russh::keys::PrivateKey>>>,
 }
 
 impl Shared {
@@ -126,6 +130,11 @@ pub async fn run<T>(io: T, client: String, policy: Policy) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
+    // Before anything is served: a key that cannot be read must stop the router from starting.
+    let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
+    let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
+
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -135,7 +144,7 @@ where
     if let Some(runner) = runner {
         tokio::spawn(runner);
     }
-    let shared = Arc::new(Shared { client, policy, pool: Mutex::default() });
+    let shared = Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys });
     tokio::spawn(serve_tcp(tcp.expect("tcp enabled"), shared.clone()));
     tokio::spawn(serve_udp(udp.expect("udp enabled"), shared));
 
@@ -171,6 +180,21 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
                 Err(reason) => return shared.log("tcp", src, dst, None, "deny", reason),
             };
             let host = host_of(&target);
+            if let Target::Host(name, port) = &target
+                && let Some(rule) = shared.policy.ssh_rule(name, *port)
+            {
+                return match resolve(&target, &shared.policy).await {
+                    Ok(addr) => {
+                        let (logger, name) = (shared.clone(), name.clone());
+                        let report = {
+                            let name = name.clone();
+                            move |action: &str, reason: &str| logger.log("ssh", src, dst, Some(&name), action, reason)
+                        };
+                        ssh::proxy(stream, shared.ssh_host_key.clone(), shared.ssh_keys[rule].clone(), addr, name, *port, report).await
+                    }
+                    Err(e) => shared.log("ssh", src, dst, host, "error", &e.to_string()),
+                };
+            }
             let connect = async {
                 let addr = resolve(&target, &shared.policy).await?;
                 tokio::net::TcpStream::connect(addr).await

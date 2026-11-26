@@ -16,6 +16,39 @@ pub struct Policy {
     pub dns: Dns,
     #[serde(default)]
     pub allow_ip: Vec<AllowIp>,
+    #[serde(default)]
+    pub ssh: Vec<Ssh>,
+    /// The key shown to clients on SSH connections the router terminates.
+    /// Unset means a fresh one per run.
+    pub ssh_host_key: Option<KeySource>,
+}
+
+/// A destination whose SSH logins the router performs itself with its ssh-agent.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Ssh {
+    pub host: String,
+    #[serde(default = "ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub key: KeySource,
+}
+
+/// Where the router gets the private key it logs in with.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum KeySource {
+    /// Ask the ssh-agent at `SSH_AUTH_SOCK` to sign; the key never enters the router.
+    #[default]
+    Agent,
+    /// Run this command once at startup and read the key from its output.
+    Command(Vec<String>),
+    /// Read the key from this file once at startup.
+    File(std::path::PathBuf),
+}
+
+fn ssh_port() -> u16 {
+    22
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -62,19 +95,25 @@ pub fn normalize(name: &str) -> String {
     name.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// `*.example.com` matches subdomains only, not `example.com` itself.
+fn matches(pattern: &str, name: &str) -> bool {
+    let (pattern, name) = (normalize(pattern), normalize(name));
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => name
+            .strip_suffix(suffix)
+            .is_some_and(|rest| rest.ends_with('.')),
+        None => name == pattern,
+    }
+}
+
 impl Policy {
-    /// `*.example.com` matches subdomains only, not `example.com` itself.
     pub fn host_denied(&self, name: &str) -> bool {
-        let name = normalize(name);
-        self.dns.deny.iter().any(|pattern| {
-            let pattern = normalize(pattern);
-            match pattern.strip_prefix("*.") {
-                Some(suffix) => name
-                    .strip_suffix(suffix)
-                    .is_some_and(|rest| rest.ends_with('.')),
-                None => name == pattern,
-            }
-        })
+        self.dns.deny.iter().any(|pattern| matches(pattern, name))
+    }
+
+    /// Index into `ssh` of the first rule covering this destination.
+    pub fn ssh_rule(&self, name: &str, port: u16) -> Option<usize> {
+        self.ssh.iter().position(|rule| rule.port == port && matches(&rule.host, name))
     }
 
     pub fn ip_allowed(&self, ip: Ipv4Addr, port: u16) -> bool {
@@ -128,6 +167,52 @@ mod tests {
         assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 2, 10), 5432));
         assert!(p.ip_allowed(Ipv4Addr::new(10, 0, 0, 7), 22));
         assert!(!p.ip_allowed(Ipv4Addr::new(10, 0, 0, 8), 22));
+    }
+
+    #[test]
+    fn ssh_rule_matches_host_and_port() {
+        let p = policy(
+            r#"
+            [[ssh]]
+            host = "github.com"
+            [[ssh]]
+            host = "*.internal.example"
+            port = 2222
+            "#,
+        );
+        assert_eq!(p.ssh_rule("GitHub.com", 22), Some(0));
+        assert_eq!(p.ssh_rule("github.com", 443), None);
+        assert_eq!(p.ssh_rule("gitlab.com", 22), None);
+        assert_eq!(p.ssh_rule("a.internal.example", 2222), Some(1));
+        assert_eq!(p.ssh_rule("a.internal.example", 22), None);
+        assert_eq!(Policy::default().ssh_rule("github.com", 22), None);
+    }
+
+    #[test]
+    fn ssh_key_sources() {
+        let p = policy(
+            r#"
+            [[ssh]]
+            host = "a"
+            [[ssh]]
+            host = "b"
+            key = "agent"
+            [[ssh]]
+            host = "c"
+            key.command = ["op", "read", "op://dev/key"]
+            [[ssh]]
+            host = "d"
+            key.file = "/keys/id_ed25519"
+            "#,
+        );
+        assert_eq!(p.ssh[0].key, KeySource::Agent);
+        assert_eq!(p.ssh[1].key, KeySource::Agent);
+        assert_eq!(p.ssh[2].key, KeySource::Command(vec!["op".into(), "read".into(), "op://dev/key".into()]));
+        assert_eq!(p.ssh[3].key, KeySource::File("/keys/id_ed25519".into()));
+        assert!(toml::from_str::<Policy>("[[ssh]]\nhost = \"a\"\nkey = \"typo\"").is_err());
+        assert_eq!(p.ssh_host_key, None);
+        let p = policy("ssh_host_key.file = \"/keys/host\"");
+        assert_eq!(p.ssh_host_key, Some(KeySource::File("/keys/host".into())));
     }
 
     #[test]
