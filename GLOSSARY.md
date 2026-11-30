@@ -1,0 +1,41 @@
+# kuroko
+
+AI エージェントが動く環境に秘密情報を置かずに、認証の必要な通信を行えるようにするための道具。network の制御と secret の挿入だけを行う。
+
+## Language
+
+**proxy**:
+client の通信を受け取り、宛先ごとに通すか通さないかを決め、必要な secret を挿入するもの。このツールの本体。
+_Avoid_: router、broker、gateway
+
+**client**:
+通信を proxy に流す側の、ネットワーク上で 1 つのホストとして振る舞う単位。物理マシン 1 台、VM 1 台、コンテナ 1 つがそれぞれ 1 つの client であり、同じ OS の中のユーザーは別の client として区別しない。
+_Avoid_: エージェント環境、sandbox
+
+**secret**:
+client に置かず、proxy だけが持つ認証情報。SSH の鍵や API のトークンなど。
+_Avoid_: credential、資格情報
+
+**挿入**:
+client が持たない secret を、proxy が client の通信に代わりに使うこと。
+_Avoid_: 差し込み、injection
+
+**セットアップ**:
+client の通信を proxy に流すために、client のあるホストで 1 回だけ行う準備。
+_Avoid_: 導入、インストール
+
+**招待**:
+proxy が client の名前を決めて発行する、1 回限りで数分だけ有効な参加の資格。proxy のアドレスと id、合言葉を含む。
+_Avoid_: token、トークン、承認
+
+**参加**:
+client が招待を使って、proxy にその名前の client として受け入れられること。
+_Avoid_: ペアリング、登録、enroll
+
+**流し分け**:
+client のあるホストの通信のうち、どれを proxy に流すかを選ぶこと。利用者の使い勝手のための選択であり、守りの境界ではない。
+_Avoid_: フィルター、横取りの条件
+
+**規則**:
+ある client について、宛先ごとの扱いと、使う secret を決める設定。
+_Avoid_: policy、ルール
