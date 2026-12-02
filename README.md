@@ -14,7 +14,7 @@ mise exec -- cargo build --release
 実行ファイルは 2 つです。
 
 - `kuroko`: proxy。常駐して client を受け、判定し、secret を挿入する。一般ユーザーで動かす。
-- `kuroko-tun`: client の側で TUN を作り、招待で proxy に参加して、パケットを運ぶ。root が必要。設定も secret も持たない。
+- `kuroko-tun`: client の側で常駐し、TUN を作り、招待で proxy に参加して、パケットを運ぶ。セットアップに root が必要。設定も secret も持たない。
 
 ### proxy を動かす
 
@@ -35,43 +35,43 @@ kuroko invite /path/to/kuroko.toml agent-mac [address]
 ```
 
 `[address]` は client から proxy に届くアドレスで、省略すると `listen` を使います。
-client の側で、招待を標準入力から渡して参加します。招待はコマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
+client の側では、どの通信を proxy に流すかを選んでセットアップします(今は macOS のみ)。招待は標準入力から渡します。コマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
 
 ```sh
-sudo kuroko-tun join            # 招待を尋ねられるので貼り付ける
-kuroko invite kuroko.toml agent-mac | sudo kuroko-tun join   # 同じマシンなら直接渡せる
+# エージェントのユーザー(agent)の通信だけを流す
+kuroko invite kuroko.toml agent-mac | sudo kuroko-tun setup --user agent
+
+# このホストの全通信を流す(警告と確認が出る。--yes で省ける)
+kuroko invite kuroko.toml agent-mac 192.168.64.1:7000 | sudo kuroko-tun setup --all
+
+# Mac の再起動の後など、参加し直すとき
+kuroko invite kuroko.toml agent-mac | sudo kuroko-tun join
+
+# やめるとき
+sudo kuroko-tun uninstall
 ```
 
-- client の鍵はメモリの上だけにあり、`kuroko-tun` が終わると消えます。終わった後は、招待からやり直します。
-- 接続が切れても、`kuroko-tun` は動いている限り同じ鍵で接続し直します。proxy を再起動しても参加は続きます。
+別のホストの client には、招待を ssh などで流し込みます(`kuroko invite ... | ssh client-host sudo kuroko-tun join`)。
+
+`setup` は次を行います。
+
+- `kuroko-tun` を `/usr/local/libexec/kuroko-tun` に置き、launchd に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
+- pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
+- 招待を、root だけが開けるソケット(`/var/run/kuroko-tun.sock`)で常駐の `kuroko-tun` に渡し、参加する。
+
+参加している間だけ、選んだ通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、選んだ通信は止まり、proxy を通らずに外へ出ることはありません。
+
+- client の鍵はメモリの上だけにあり、常駐の `kuroko-tun` が止まると消えます。その後は、招待からやり直します。
+- 接続が切れても、同じ鍵で接続し直します。proxy を再起動しても参加は続きます。
 - 最後の接続から 24 時間たった参加は無効になります。同じ名前で新しく参加すると、古いほうは無効になります。
-- 参加を取り消すと、接続中のものも数秒で切れます。
+- 参加を取り消すと、接続中のものも数秒で切れ、その client の通信は止まります。
+- IPv6 は、参加していてもいなくても拒否します。すぐ拒否を返すので、IPv4 に切り替わります。
+- 参加していない間の IPv4 は、すぐ拒否ではなく時間切れで失敗します。
+- `--all` は、proxy と同じホストでは使えません。proxy 自身の通信が TUN に戻ってしまうためです。また、招待のアドレスは IP で書く必要があります。参加するまで名前解決もできないためです。
 
 ```sh
 kuroko revoke /path/to/kuroko.toml agent-mac
 ```
-
-### client の通信を TUN に向ける
-
-起動時に `kuroko-tun` がインターフェース名とゲートウェイのアドレスを標準エラーに出します。エージェントの通信を TUN へ向ける経路の設定は、OS の側で行います。`kuroko-tun` は経路を変更しません。
-`kuroko-tun` 自身の通信が TUN に戻らないようにしてください。下の例のようにユーザーを条件にすれば、エージェント以外のユーザーの通信は対象になりません。
-
-macOS で特定のユーザーの通信だけを向ける pf の規則の例です(`utun5` は起動時に表示された名前に、`agent` は対象のユーザーに置き換える)。`/etc/pf.conf` は書き換えず、既存の `com.apple/*` の下に読み込みます。
-
-```
-pass out quick route-to (utun5 10.209.0.2) inet proto { tcp udp } from any to ! 127.0.0.0/8 user agent
-block return out quick inet6 proto { tcp udp } from any to ! ::1 user agent
-```
-
-```sh
-sudo pfctl -E                                   # 表示された Token を控える
-sudo pfctl -a com.apple/kuroko -f rules.pf
-# 戻すとき
-sudo pfctl -a com.apple/kuroko -F all
-sudo pfctl -X <Token>
-```
-
-kuroko は IPv6 を扱わないので、2 行目で対象のユーザーの IPv6 を拒否します。これがないと、IPv6 の通信は kuroko を通らずに外へ出ます。
 
 エージェントの名前解決が kuroko を通らない環境(同じマシンの別ユーザーなど)では、接続は本物の IP 宛てに届きます。その場合は `sniff` を有効にします。
 

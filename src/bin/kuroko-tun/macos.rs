@@ -1,0 +1,373 @@
+//! macOS: launchd starts the carrier at boot, and pf steers traffic into its TUN.
+//! The pf rules live in the `com.apple/kuroko` anchor; /etc/pf.conf is left alone.
+
+use crate::{Steer, carry};
+use futures::StreamExt;
+use kuroko::identity::Identity;
+use kuroko::join::{Hello, Invitation, JoinError, connect};
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::task::JoinHandle;
+
+const LABEL: &str = "kuroko.tun";
+const PLIST: &str = "/Library/LaunchDaemons/kuroko.tun.plist";
+const BIN: &str = "/usr/local/libexec/kuroko-tun";
+/// Only root can open it, so only root can hand the carrier an invitation.
+const SOCKET: &str = "/var/run/kuroko-tun.sock";
+const PF_TOKEN: &str = "/var/run/kuroko-tun.pf-token";
+const LOG: &str = "/var/log/kuroko-tun.log";
+const ANCHOR: &str = "com.apple/kuroko";
+
+// A private point-to-point pair for the interface.
+const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
+const PEER: &str = "10.209.0.2";
+const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The pf rules for one state of the carrier. Steered traffic is blocked unless
+/// the carrier has joined (`tun` is set), so nothing leaks while it is down.
+pub fn rules(steer: &Steer, tun: Option<&str>, proxy: Option<SocketAddr>) -> String {
+    let who = match steer {
+        Steer::User(name) => format!(" user {name}"),
+        Steer::All => String::new(),
+    };
+    let mut rules = String::new();
+    if let (Steer::All, Some(proxy)) = (steer, proxy) {
+        // With --all the carrier's own connection to the proxy is steered traffic too.
+        rules += &format!("pass out quick inet proto tcp from any to {} port {}\n", proxy.ip(), proxy.port());
+    }
+    if let Some(tun) = tun {
+        rules += &format!("pass out quick route-to ({tun} {PEER}) inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
+    }
+    // shortcut: no IPv4 block form fails a local connect at once (tested on macOS 26.5), so blocked IPv4 times out; answer from the TUN if that wait matters
+    rules += &format!("block return out quick inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
+    // The proxy handles IPv4 only, so IPv6 is refused whether joined or not; ICMPv6 makes clients fall back to IPv4 at once.
+    rules += &format!("block return-icmp6 out quick inet6 proto {{ tcp udp }} from any to ! ::1{who}\n");
+    rules
+}
+
+fn pfctl(args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let mut child = Command::new("/sbin/pfctl")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("pfctl: {e}"))?;
+    child.stdin.take().expect("piped").write_all(input.unwrap_or("").as_bytes()).map_err(|e| format!("pfctl: {e}"))?;
+    let out = child.wait_with_output().map_err(|e| format!("pfctl: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        return Err(format!("pfctl {}: {}", args.join(" "), text.trim()));
+    }
+    Ok(text)
+}
+
+struct Pf {
+    steer: Steer,
+    lock: Mutex<()>,
+}
+
+impl Pf {
+    /// Makes sure our anchor is evaluated, enables pf, and blocks steered traffic.
+    fn start(steer: Steer) -> Result<Pf, String> {
+        let has_anchor = |rules: &str| rules.contains("anchor \"com.apple/*\"");
+        if !has_anchor(&pfctl(&["-s", "rules"], None)?) {
+            pfctl(&["-f", "/etc/pf.conf"], None)?;
+            if !has_anchor(&pfctl(&["-s", "rules"], None)?) {
+                return Err("pf's main rules do not evaluate the com.apple anchors; /etc/pf.conf may be modified".into());
+            }
+        }
+        release_pf();
+        let enabled = pfctl(&["-E"], None)?;
+        if let Some(token) = enabled.lines().find_map(|line| line.strip_prefix("Token : ")) {
+            fs::write(PF_TOKEN, token.trim()).map_err(|e| format!("{PF_TOKEN}: {e}"))?;
+        }
+        let pf = Pf { steer, lock: Mutex::new(()) };
+        pf.set(None, None)?;
+        Ok(pf)
+    }
+
+    fn set(&self, tun: Option<&str>, proxy: Option<SocketAddr>) -> Result<(), String> {
+        let _held = self.lock.lock().unwrap();
+        pfctl(&["-a", ANCHOR, "-f", "-"], Some(&rules(&self.steer, tun, proxy))).map(|_| ())
+    }
+}
+
+/// Drops the pf reference a previous run took, so pf goes back to how it was.
+fn release_pf() {
+    if let Ok(token) = fs::read_to_string(PF_TOKEN) {
+        let _ = pfctl(&["-X", token.trim()], None);
+        let _ = fs::remove_file(PF_TOKEN);
+    }
+}
+
+type TunFramed = tokio_util::codec::Framed<tun::AsyncDevice, tun::TunPacketCodec>;
+
+/// The resident carrier: holds the TUN, waits for invitations on the socket, and
+/// keeps one session with the proxy.
+pub async fn daemon(steer: Steer) -> Result<(), String> {
+    let pf = Arc::new(Pf::start(steer.clone())?);
+    let mut config = tun::Configuration::default();
+    config.address(ADDRESS).destination(PEER.parse::<std::net::Ipv4Addr>().unwrap()).netmask((255, 255, 255, 252)).up();
+    let device = tun::create_as_async(&config).map_err(|e| format!("tun: {e}"))?;
+    let tun_name = tun::AbstractDevice::tun_name(&*device).map_err(|e| format!("tun: {e}"))?;
+    let tun = Arc::new(tokio::sync::Mutex::new(device.into_framed()));
+
+    let _ = fs::remove_file(SOCKET);
+    let listener = UnixListener::bind(SOCKET).map_err(|e| format!("{SOCKET}: {e}"))?;
+    fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
+    eprintln!("kuroko-tun: {tun_name} ready, waiting for an invitation on {SOCKET}");
+
+    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut session: Option<JoinHandle<()>> = None;
+    loop {
+        tokio::select! {
+            _ = stop.recv() => {
+                let _ = pf.set(None, None);
+                let _ = fs::remove_file(SOCKET);
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let Ok((conn, _)) = accepted else { continue };
+                let (read, mut write) = conn.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(read).read_line(&mut line).await;
+                let reply = match line.parse::<Invitation>() {
+                    Err(e) => format!("error {e}"),
+                    Ok(invitation) => {
+                        // A new invitation replaces whatever session there was.
+                        if let Some(old) = session.take() {
+                            old.abort();
+                            let _ = old.await;
+                        }
+                        match start(invitation, &steer, pf.clone(), tun.clone(), tun_name.clone()).await {
+                            Ok((handle, client)) => {
+                                session = Some(handle);
+                                format!("ok joined as {client}")
+                            }
+                            Err(e) => format!("error {e}"),
+                        }
+                    }
+                };
+                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+            }
+        }
+    }
+}
+
+/// Joins with the invitation, then hands the connection to a session task.
+async fn start(
+    invitation: Invitation,
+    steer: &Steer,
+    pf: Arc<Pf>,
+    tun: Arc<tokio::sync::Mutex<TunFramed>>,
+    tun_name: String,
+) -> Result<(JoinHandle<()>, String), String> {
+    let proxy = match steer {
+        // shortcut: --all needs the proxy as an IP, since name lookups are blocked until joined; resolve it first if names are wanted
+        Steer::All => {
+            let address: SocketAddr = invitation.address.parse().map_err(|_| "with --all the invitation's address must be an IP and port")?;
+            if address.ip().is_loopback() {
+                return Err("--all cannot be used on the proxy's own host: the proxy's traffic would loop back into it".into());
+            }
+            Some(address)
+        }
+        Steer::User(_) => None,
+    };
+    pf.set(None, proxy)?;
+    let me = Identity::generate();
+    let (stream, client) = match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Join(&invitation.secret)).await {
+        Ok(joined) => joined,
+        Err(e) => {
+            pf.set(None, None)?;
+            return Err(e.to_string());
+        }
+    };
+    pf.set(Some(&tun_name), proxy)?;
+    let handle = tokio::spawn(async move {
+        let mut guard = tun.lock().await;
+        let (mut to_tun, mut from_tun) = (&mut *guard).split();
+        let mut stream = Some(stream);
+        let mut wait = Duration::from_secs(1);
+        loop {
+            if let Some(live) = stream.take() {
+                let lost = carry(live, &mut to_tun, &mut from_tun).await;
+                eprintln!("kuroko-tun: connection to the proxy lost: {lost}");
+                wait = Duration::from_secs(1);
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(RETRY_MAX);
+            match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Resume).await {
+                Ok((live, _)) => {
+                    eprintln!("kuroko-tun: reconnected");
+                    stream = Some(live);
+                }
+                Err(JoinError::Refused(reason)) => {
+                    eprintln!("kuroko-tun: the proxy refused: {reason}; blocking until invited again");
+                    let _ = pf.set(None, None);
+                    return;
+                }
+                Err(e) => eprintln!("kuroko-tun: reconnecting in {}s: {e}", wait.as_secs()),
+            }
+        }
+    });
+    Ok((handle, client))
+}
+
+/// Hands an invitation to the running carrier and reports what happened.
+pub async fn join(invitation: Invitation) -> Result<(), String> {
+    let conn = UnixStream::connect(SOCKET).await.map_err(|e| format!("{SOCKET}: {e} (is kuroko-tun set up, and are you root?)"))?;
+    let (read, mut write) = conn.into_split();
+    write.write_all(format!("{invitation}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(read).read_line(&mut reply).await.map_err(|e| e.to_string())?;
+    match reply.trim().split_once(' ') {
+        Some(("ok", message)) => {
+            eprintln!("{message}");
+            Ok(())
+        }
+        Some(("error", reason)) => Err(reason.to_string()),
+        _ => Err("no answer from kuroko-tun; see /var/log/kuroko-tun.log".into()),
+    }
+}
+
+fn is_root() -> bool {
+    Command::new("/usr/bin/id").arg("-u").output().is_ok_and(|o| o.stdout == b"0\n")
+}
+
+fn launchctl(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("/bin/launchctl").args(args).output().map_err(|e| format!("launchctl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("launchctl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
+}
+
+fn plist(steer: &Steer) -> String {
+    let steer_args = match steer {
+        Steer::User(name) => format!("<string>--user</string><string>{name}</string>"),
+        Steer::All => "<string>--all</string>".into(),
+    };
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LABEL}</string>
+  <key>ProgramArguments</key>
+  <array><string>{BIN}</string><string>daemon</string>{steer_args}</array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>{LOG}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// Asks on the terminal, not stdin: stdin carries the invitation.
+fn confirm(question: &str) -> bool {
+    let Ok(tty) = fs::File::options().read(true).write(true).open("/dev/tty") else { return false };
+    let _ = write!(&tty, "{question} [y/N] ");
+    let mut answer = String::new();
+    let _ = io::BufReader::new(&tty).read_line(&mut answer);
+    matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+pub async fn setup(steer: Steer, yes: bool) -> Result<(), String> {
+    if !is_root() {
+        return Err("setup needs root: run it with sudo".into());
+    }
+    match &steer {
+        Steer::User(name) => {
+            let exists = Command::new("/usr/bin/id").args(["-u", name]).output().is_ok_and(|o| o.status.success());
+            if !exists || name == "root" {
+                return Err(format!("{name}: no such user, or one that must not be steered"));
+            }
+        }
+        Steer::All => {
+            eprintln!(
+                "warning: --all sends every user's traffic on this host through the proxy, including your own.\n\
+                 Until kuroko-tun has joined, after every reboot for example, the whole host cannot reach the network."
+            );
+            if !yes && !confirm("continue?") {
+                return Err("cancelled; pass --yes to skip this question".into());
+            }
+        }
+    }
+    let invitation = crate::read_invitation()?;
+
+    let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    fs::create_dir_all("/usr/local/libexec").map_err(|e| e.to_string())?;
+    fs::copy(&me, BIN).map_err(|e| format!("{BIN}: {e}"))?;
+    fs::set_permissions(BIN, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{BIN}: {e}"))?;
+    fs::write(PLIST, plist(&steer)).map_err(|e| format!("{PLIST}: {e}"))?;
+    fs::set_permissions(PLIST, fs::Permissions::from_mode(0o644)).map_err(|e| format!("{PLIST}: {e}"))?;
+    launchctl(&["bootstrap", "system", PLIST])?;
+
+    for _ in 0..50 {
+        if UnixStream::connect(SOCKET).await.is_ok() {
+            return join(invitation).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(format!("kuroko-tun did not start; see {LOG}"))
+}
+
+pub fn uninstall() -> Result<(), String> {
+    if !is_root() {
+        return Err("uninstall needs root: run it with sudo".into());
+    }
+    let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
+    pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
+    release_pf();
+    for path in [PLIST, BIN, SOCKET] {
+        let _ = fs::remove_file(path);
+    }
+    eprintln!("removed kuroko-tun; the steered traffic now goes out directly");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_joined_blocks_only_the_steered_user() {
+        let r = rules(&Steer::User("agent".into()), None, None);
+        assert!(!r.contains("route-to"));
+        assert!(r.contains("block return out quick inet proto { tcp udp } from any to ! 127.0.0.0/8 user agent"));
+        assert!(r.contains("block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1 user agent"));
+    }
+
+    #[test]
+    fn joined_routes_before_blocking() {
+        let r = rules(&Steer::User("agent".into()), Some("utun4"), None);
+        let route = r.find("route-to (utun4 10.209.0.2)").unwrap();
+        assert!(route < r.find("block").unwrap(), "pf takes the first quick match, so routing must come first");
+        assert!(!r.contains("pass out quick inet proto tcp from any to"), "--user needs no hole for the proxy");
+    }
+
+    #[test]
+    fn all_lets_the_carrier_reach_the_proxy_and_steers_everyone() {
+        let proxy: SocketAddr = "192.168.64.1:7000".parse().unwrap();
+        let r = rules(&Steer::All, Some("utun4"), Some(proxy));
+        assert!(r.starts_with("pass out quick inet proto tcp from any to 192.168.64.1 port 7000\n"));
+        assert!(!r.contains(" user "));
+    }
+
+    #[test]
+    fn plist_runs_the_installed_binary_as_a_daemon() {
+        let p = plist(&Steer::User("agent".into()));
+        assert!(p.contains("<string>/usr/local/libexec/kuroko-tun</string><string>daemon</string><string>--user</string><string>agent</string>"));
+        assert!(plist(&Steer::All).contains("<string>daemon</string><string>--all</string>"));
+    }
+}
