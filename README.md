@@ -11,7 +11,86 @@ mise exec -- cargo build --release
 target/release/kuroko config.toml [client]
 ```
 
-標準入力から IP パケットを読み、標準出力へ IP パケットを書きます。
+入口は 2 種類あります。判定の規則と記録は共通です。
+
+### proxy として待ち受ける
+
+```sh
+target/release/kuroko config.toml [client] --listen 127.0.0.1:1080
+```
+
+指定したアドレスで SOCKS5 と HTTP の CONNECT を受けます。エージェント側は proxy として指定します。
+
+```sh
+export HTTPS_PROXY=http://127.0.0.1:1080 ALL_PROXY=socks5h://127.0.0.1:1080
+```
+
+```
+# ~/.ssh/config
+Host *
+    ProxyCommand nc -X connect -x 127.0.0.1:1080 %h %p
+```
+
+- 宛先はエージェントが要求の中で名前か IP で指定します。名前は拒否リストと、IP は `allow_ip` と照合します。
+- kuroko 自身は通信を止めません。エージェントが kuroko を通さずに外へ出られないようにするのは、OS のファイアウォールの役目です(macOS の pf、Windows のファイアウォール、Linux の nftables で、エージェントのユーザーの外向き通信を loopback 以外すべて拒否する)。
+- このポートにつないだものは、すべてその client として扱います。同じマシンの他のユーザーからも届く点に注意してください。
+- `http://` の URL をそのまま中継する方式(CONNECT を使わない proxy)と、SOCKS5 の UDP には対応していません。
+
+### TUN で受け取る
+
+TUN を作る役と、判定や鍵を扱う役は、別の実行ファイルです。
+
+- `kuroko-tun`: TUN インターフェースを作り、パケットをそのまま運ぶだけ。root が必要。設定も鍵も持たない。
+- `kuroko`: 運ばれてきたパケットを受けて判定する。一般ユーザーで、別のマシンでも動かせる。
+
+`kuroko-tun` は `--` の後に書いたコマンドを起動し、その標準入出力にパケットを流します。
+
+```sh
+# 同じマシンの別ユーザーで router を動かす
+sudo kuroko-tun -- sudo -u router kuroko /path/to/config.toml
+
+# 別のマシンで router を動かす(鍵と設定はそのマシンにだけ置く)
+sudo kuroko-tun -- sudo -u me ssh router-host kuroko /path/to/config.toml
+```
+
+起動時にインターフェース名とゲートウェイのアドレスを標準エラーに出します。エージェント側の設定は要りませんが、エージェントの通信を TUN へ向ける経路の設定は OS の側で行います。`kuroko-tun` は経路を変更しません。
+`kuroko-tun` 自身と、それが起動したコマンドの通信が TUN に戻らないようにしてください。下の例のようにユーザーを条件にすれば、エージェント以外のユーザーの通信は対象になりません。
+
+macOS で特定のユーザーの通信だけを向ける pf の規則の例です(`utun5` は起動時に表示された名前に、`agent` は対象のユーザーに置き換える)。`/etc/pf.conf` は書き換えず、既存の `com.apple/*` の下に読み込みます。
+
+```
+pass out quick route-to (utun5 10.209.0.2) inet proto { tcp udp } from any to ! 127.0.0.0/8 user agent
+block return out quick inet6 proto { tcp udp } from any to ! ::1 user agent
+```
+
+```sh
+sudo pfctl -E                                   # 表示された Token を控える
+sudo pfctl -a com.apple/kuroko -f rules.pf
+# 戻すとき
+sudo pfctl -a com.apple/kuroko -F all
+sudo pfctl -X <Token>
+```
+
+kuroko は IPv6 を扱わないので、2 行目で対象のユーザーの IPv6 を拒否します。これがないと、IPv6 の通信は kuroko を通らずに外へ出ます。
+
+エージェントの名前解決が kuroko を通らない環境(同じマシンの別ユーザーなど)では、接続は本物の IP 宛てに届きます。その場合は `sniff` を有効にします。
+
+```toml
+[client.default]
+sniff = true
+
+[[client.default.ssh]]
+host = "github.com"
+ip = ["140.82.112.0/20"]   # この範囲への 22 番を github.com とみなす。省略すると host をその場で名前解決して照合する
+```
+
+- `sniff = true` のとき、IP 宛ての接続は最初の数バイトからホスト名を読みます(TLS の SNI、HTTP の Host)。読めた名前を、名前で指定された接続と同じに扱います。エージェントが選んだ IP は使わず、kuroko が自分で名前解決した先につなぎます。
+- ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない)は、`allow_ip` か `ssh` の規則に一致しなければ拒否します。
+- SSH には読めるホスト名がないので、`ssh` の規則の `ip`(なければ `host` の名前解決の結果)と宛先の IP を照合します。
+
+### パケットを受け取る
+
+`--listen` を付けないと、標準入力から IP パケットを読み、標準出力へ IP パケットを書きます。
 パケットは 1 つずつ、先頭に長さ(4 バイト、ビッグエンディアン)を付けて並べます。
 判定の記録は、1 件につき 1 行の JSON で標準エラーに出ます。
 `client` を省略すると `default` を使います。

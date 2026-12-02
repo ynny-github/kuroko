@@ -18,6 +18,10 @@ pub struct Policy {
     pub allow_ip: Vec<AllowIp>,
     #[serde(default)]
     pub ssh: Vec<Ssh>,
+    /// For clients whose DNS never reaches the router: take the host name from the
+    /// first bytes of a connection (TLS, HTTP) instead of refusing a bare IP.
+    #[serde(default)]
+    pub sniff: bool,
     /// The key shown to clients on SSH connections the router terminates.
     /// Unset means a fresh one per run.
     pub ssh_host_key: Option<KeySource>,
@@ -32,6 +36,11 @@ pub struct Ssh {
     pub port: u16,
     #[serde(default)]
     pub key: KeySource,
+    /// Addresses that mean this host when a client connects by bare IP. SSH carries
+    /// no host name to read, so this is how such a connection is recognised.
+    /// Empty means whatever `host` resolves to at that moment.
+    #[serde(default)]
+    pub ip: Vec<Cidr>,
 }
 
 /// Where the router gets the private key it logs in with.
@@ -211,6 +220,9 @@ mod tests {
         assert_eq!(p.ssh[3].key, KeySource::File("/keys/id_ed25519".into()));
         assert!(toml::from_str::<Policy>("[[ssh]]\nhost = \"a\"\nkey = \"typo\"").is_err());
         assert_eq!(p.ssh_host_key, None);
+        assert!(!p.sniff && p.ssh[0].ip.is_empty());
+        let p = policy("sniff = true\n[[ssh]]\nhost = \"github.com\"\nip = [\"140.82.112.0/20\"]");
+        assert!(p.sniff && p.ssh[0].ip[0].contains(Ipv4Addr::new(140, 82, 121, 4)));
         let p = policy("ssh_host_key.file = \"/keys/host\"");
         assert_eq!(p.ssh_host_key, Some(KeySource::File("/keys/host".into())));
     }

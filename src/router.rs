@@ -1,16 +1,18 @@
 use crate::dns;
 use crate::fakeip::{self, FakeIpPool};
-use crate::policy::Policy;
+use crate::policy::{Policy, normalize};
+use crate::sniff::{self, Sniff};
 use crate::ssh;
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket, udp::UdpMsg};
 use serde_json::json;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
@@ -18,6 +20,8 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PACKET: usize = 65535;
+const SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
+const SNIFF_LIMIT: usize = 16384;
 
 #[derive(Debug, PartialEq)]
 pub enum Target {
@@ -43,6 +47,29 @@ pub fn decide(dst: SocketAddr, policy: &Policy, pool: &FakeIpPool) -> Result<Tar
         return Ok(Target::Ip(ip, dst.port()));
     }
     Err("literal ip is not in allow_ip")
+}
+
+/// The same decision for a destination the client named itself (SOCKS, HTTP CONNECT)
+/// instead of reaching through a stand-in address.
+pub fn decide_named(host: &str, port: u16, policy: &Policy) -> Result<Target, &'static str> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(ip) if policy.ip_allowed(ip, port) => Ok(Target::Ip(ip, port)),
+            IpAddr::V4(_) => Err("literal ip is not in allow_ip"),
+            IpAddr::V6(_) => Err("ipv6 is not supported"),
+        };
+    }
+    // Resolvers also read forms like "2130706433" or "0x7f.1" as addresses, which
+    // would slip a literal IP past the check above as if it were a name.
+    let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
+    let numeric = last.bytes().all(|b| b.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x");
+    if last.is_empty() || numeric {
+        return Err("host is not a valid name");
+    }
+    if policy.host_denied(host) {
+        return Err("host is on the deny list");
+    }
+    Ok(Target::Host(normalize(host), port))
 }
 
 /// Addresses a public host name has no business resolving to. Without this check a
@@ -77,7 +104,7 @@ async fn resolve(target: &Target, policy: &Policy) -> io::Result<SocketAddr> {
     }))
 }
 
-struct Shared {
+pub(crate) struct Shared {
     client: String,
     policy: Policy,
     pool: Mutex<FakeIpPool>,
@@ -87,11 +114,23 @@ struct Shared {
 }
 
 impl Shared {
+    /// Loads every key first: one that cannot be read must stop the router from starting.
+    pub(crate) fn new(client: String, policy: Policy) -> io::Result<Arc<Self>> {
+        let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
+        let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+        let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
+        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys }))
+    }
+
+    pub(crate) fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     fn decide(&self, dst: SocketAddr) -> Result<Target, &'static str> {
         decide(dst, &self.policy, &self.pool.lock().unwrap())
     }
 
-    fn log(&self, proto: &str, src: SocketAddr, dst: SocketAddr, host: Option<&str>, action: &str, reason: &str) {
+    pub(crate) fn log(&self, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) {
         eprintln!("{}", log_line(&self.client, proto, src, dst, host, action, reason));
     }
 }
@@ -100,7 +139,7 @@ pub fn log_line(
     client: &str,
     proto: &str,
     src: SocketAddr,
-    dst: SocketAddr,
+    dst: impl Display,
     host: Option<&str>,
     action: &str,
     reason: &str,
@@ -130,11 +169,7 @@ pub async fn run<T>(io: T, client: String, policy: Policy) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
-    // Before anything is served: a key that cannot be read must stop the router from starting.
-    let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
-    let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
-    let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
-
+    let shared = Shared::new(client, policy)?;
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -144,7 +179,6 @@ where
     if let Some(runner) = runner {
         tokio::spawn(runner);
     }
-    let shared = Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys });
     tokio::spawn(serve_tcp(tcp.expect("tcp enabled"), shared.clone()));
     tokio::spawn(serve_udp(udp.expect("udp enabled"), shared));
 
@@ -171,47 +205,121 @@ where
 }
 
 async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
-    while let Some((mut stream, src, dst)) = listener.next().await {
+    while let Some((stream, src, dst)) = listener.next().await {
         let shared = shared.clone();
         tokio::spawn(async move {
-            let target = match shared.decide(dst) {
-                Ok(target) => target,
+            match shared.decide(dst) {
+                Ok(target) => forward(shared, stream, src, dst.to_string(), target).await,
+                Err(_) if shared.policy.sniff && is_bare_ip(dst) => by_bare_ip(shared, stream, src, dst).await,
                 // Dropping the stream closes it, so the client fails fast instead of timing out.
-                Err(reason) => return shared.log("tcp", src, dst, None, "deny", reason),
-            };
-            let host = host_of(&target);
-            if let Target::Host(name, port) = &target
-                && let Some(rule) = shared.policy.ssh_rule(name, *port)
-            {
-                return match resolve(&target, &shared.policy).await {
-                    Ok(addr) => {
-                        let (logger, name) = (shared.clone(), name.clone());
-                        let report = {
-                            let name = name.clone();
-                            move |action: &str, reason: &str| logger.log("ssh", src, dst, Some(&name), action, reason)
-                        };
-                        ssh::proxy(stream, shared.ssh_host_key.clone(), shared.ssh_keys[rule].clone(), addr, name, *port, report).await
-                    }
-                    Err(e) => shared.log("ssh", src, dst, host, "error", &e.to_string()),
-                };
-            }
-            let connect = async {
-                let addr = resolve(&target, &shared.policy).await?;
-                tokio::net::TcpStream::connect(addr).await
-            };
-            // Without a limit, an unreachable host holds the client open and never shows up in the log.
-            let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-                Ok(result) => result,
-                Err(_) => Err(io::Error::other("upstream connect timed out")),
-            };
-            match upstream {
-                Ok(mut upstream) => {
-                    shared.log("tcp", src, dst, host, "allow", "");
-                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-                }
-                Err(e) => shared.log("tcp", src, dst, host, "error", &e.to_string()),
+                Err(reason) => shared.log("tcp", src, dst, None, "deny", reason),
             }
         });
+    }
+}
+
+fn is_bare_ip(dst: SocketAddr) -> bool {
+    matches!(dst.ip(), IpAddr::V4(ip) if !fakeip::is_fake(ip))
+}
+
+/// The `ssh` rule host that a bare IP stands for, if any. Wildcard rules cannot
+/// match: there would be no name to log in to.
+async fn ssh_host_by_ip(policy: &Policy, ip: Ipv4Addr, port: u16) -> Option<String> {
+    for rule in policy.ssh.iter().filter(|rule| rule.port == port && !rule.host.contains('*')) {
+        let matched = if rule.ip.is_empty() {
+            let resolved = tokio::net::lookup_host((rule.host.as_str(), port)).await;
+            resolved.is_ok_and(|mut addrs| addrs.any(|addr| addr.ip() == IpAddr::V4(ip)))
+        } else {
+            rule.ip.iter().any(|cidr| cidr.contains(ip))
+        };
+        if matched {
+            return Some(normalize(&rule.host));
+        }
+    }
+    None
+}
+
+/// Works out which host a connection to a bare IP is meant for, then treats it
+/// exactly like a connection that named that host. The address the client chose
+/// is not used again: the router resolves the name itself.
+async fn by_bare_ip<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let IpAddr::V4(ip) = dst.ip() else { return };
+    if let Some(name) = ssh_host_by_ip(&shared.policy, ip, dst.port()).await {
+        return forward(shared, stream, src, dst.to_string(), Target::Host(name, dst.port())).await;
+    }
+    let mut seen = Vec::new();
+    let read = async {
+        loop {
+            match sniff::host(&seen) {
+                Sniff::Host(name) => return Ok(name),
+                Sniff::Unknown => return Err("no host name in the first bytes"),
+                Sniff::NeedMore if seen.len() >= SNIFF_LIMIT => return Err("no host name in the first bytes"),
+                Sniff::NeedMore => {}
+            }
+            match stream.read_buf(&mut seen).await {
+                Ok(n) if n > 0 => {}
+                _ => return Err("closed before sending a host name"),
+            }
+        }
+    };
+    // A protocol where the server speaks first never sends anything here.
+    let name = match tokio::time::timeout(SNIFF_TIMEOUT, read).await {
+        Ok(Ok(name)) => name,
+        Ok(Err(reason)) => return shared.log("tcp", src, dst, None, "deny", reason),
+        Err(_) => return shared.log("tcp", src, dst, None, "deny", "sent nothing to read a host name from"),
+    };
+    match decide_named(&name, dst.port(), &shared.policy) {
+        Ok(target) => {
+            // Hand the bytes already read back in front of the rest of the stream.
+            let (rest, write) = tokio::io::split(stream);
+            let replayed = tokio::io::join(std::io::Cursor::new(seen).chain(rest), write);
+            forward(shared, replayed, src, dst.to_string(), target).await
+        }
+        Err(reason) => shared.log("tcp", src, dst, Some(&name), "deny", reason),
+    }
+}
+
+/// Carries one allowed TCP connection to its target: through the SSH login for
+/// destinations with an `ssh` rule, untouched otherwise. `dst` is only for the log.
+pub(crate) async fn forward<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, target: Target)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let host = host_of(&target);
+    if let Target::Host(name, port) = &target
+        && let Some(rule) = shared.policy.ssh_rule(name, *port)
+    {
+        return match resolve(&target, &shared.policy).await {
+            Ok(addr) => {
+                let (logger, name) = (shared.clone(), name.clone());
+                let report = {
+                    let name = name.clone();
+                    move |action: &str, reason: &str| logger.log("ssh", src, &dst, Some(&name), action, reason)
+                };
+                let (host_key, key) = (shared.ssh_host_key.clone(), shared.ssh_keys[rule].clone());
+                ssh::proxy(stream, host_key, key, addr, name, *port, report).await
+            }
+            Err(e) => shared.log("ssh", src, &dst, host, "error", &e.to_string()),
+        };
+    }
+    let connect = async {
+        let addr = resolve(&target, &shared.policy).await?;
+        tokio::net::TcpStream::connect(addr).await
+    };
+    // Without a limit, an unreachable host holds the client open and never shows up in the log.
+    let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::other("upstream connect timed out")),
+    };
+    match upstream {
+        Ok(mut upstream) => {
+            shared.log("tcp", src, &dst, host, "allow", "");
+            let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+        }
+        Err(e) => shared.log("tcp", src, &dst, host, "error", &e.to_string()),
     }
 }
 
@@ -346,6 +454,21 @@ mod tests {
         assert!(decide(sock("192.168.1.10:22"), &p, &pool).is_err());
         assert!(decide(sock("1.1.1.1:443"), &p, &pool).is_err());
         assert!(decide(sock("1.1.1.1:443"), &Policy::default(), &pool).is_err());
+    }
+
+    #[test]
+    fn named_destinations() {
+        let p = policy("dns.deny = [\"evil.example\"]\n[[allow_ip]]\ncidr = \"192.168.1.10\"\nport = 5432");
+        assert_eq!(decide_named("Example.com.", 443, &p), Ok(Target::Host("example.com".into(), 443)));
+        assert!(decide_named("evil.example", 443, &p).is_err());
+        // A literal address is held to allow_ip even when it arrives where a name is expected.
+        assert_eq!(decide_named("192.168.1.10", 5432, &p), Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10), 5432)));
+        assert!(decide_named("192.168.1.10", 22, &p).is_err());
+        assert!(decide_named("1.1.1.1", 443, &p).is_err());
+        assert!(decide_named("::1", 443, &p).is_err());
+        for sneaky in ["2130706433", "0x7f.1", "0x7f000001", "127.1", "1.1.1.1.", "017700000001", "", "."] {
+            assert!(decide_named(sneaky, 443, &p).is_err(), "{sneaky}");
+        }
     }
 
     #[test]

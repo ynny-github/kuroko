@@ -11,6 +11,7 @@ russh = "0.65.4"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 simple-dns = "0.13.1"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "process"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "1.2.2"
+tun = { version = "0.8.15", features = ["async"] }
