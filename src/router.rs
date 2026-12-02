@@ -9,7 +9,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -28,14 +28,12 @@ pub enum Target {
     /// Reached through a stand-in address; the router resolves the name itself.
     Host(String, u16),
     /// A literal address that the policy lists in `allow_ip`.
-    Ip(Ipv4Addr, u16),
+    Ip(IpAddr, u16),
 }
 
 /// Where a packet addressed to `dst` may go, or why it may not go anywhere.
 pub fn decide(dst: SocketAddr, policy: &Policy, pool: &FakeIpPool) -> Result<Target, &'static str> {
-    let IpAddr::V4(ip) = dst.ip() else {
-        return Err("ipv6 is not supported");
-    };
+    let ip = dst.ip();
     if fakeip::is_fake(ip) {
         let name = pool.name_of(ip).ok_or("address was not handed out by dns")?;
         if policy.host_denied(name) {
@@ -52,11 +50,11 @@ pub fn decide(dst: SocketAddr, policy: &Policy, pool: &FakeIpPool) -> Result<Tar
 /// The same decision for a destination the client named itself (SOCKS, HTTP CONNECT)
 /// instead of reaching through a stand-in address.
 pub fn decide_named(host: &str, port: u16, policy: &Policy) -> Result<Target, &'static str> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(ip) if policy.ip_allowed(ip, port) => Ok(Target::Ip(ip, port)),
-            IpAddr::V4(_) => Err("literal ip is not in allow_ip"),
-            IpAddr::V6(_) => Err("ipv6 is not supported"),
+    // HTTP Host headers and URLs bracket IPv6 literals.
+    if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        return match policy.ip_allowed(ip, port) {
+            true => Ok(Target::Ip(ip, port)),
+            false => Err("literal ip is not in allow_ip"),
         };
     }
     // Resolvers also read forms like "2130706433" or "0x7f.1" as addresses, which
@@ -74,34 +72,48 @@ pub fn decide_named(host: &str, port: u16, policy: &Policy) -> Result<Target, &'
 
 /// Addresses a public host name has no business resolving to. Without this check a
 /// name the client controls could point the router at its own loopback or LAN.
-pub fn is_internal(ip: Ipv4Addr) -> bool {
-    ip.is_loopback()
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || ip.is_broadcast()
-        || ip.is_multicast()
-        || fakeip::is_fake(ip)
+pub fn is_internal(ip: IpAddr) -> bool {
+    fakeip::is_fake(ip)
+        || match ip {
+            IpAddr::V4(ip) => {
+                ip.is_loopback()
+                    || ip.is_private()
+                    || ip.is_link_local()
+                    || ip.is_unspecified()
+                    || ip.is_broadcast()
+                    || ip.is_multicast()
+            }
+            IpAddr::V6(ip) => {
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || ip.is_unicast_link_local()
+                    || ip.is_unique_local()
+                    // An IPv4 address written as IPv6 must not slip past the checks above.
+                    || ip.to_ipv4_mapped().is_some()
+            }
+        }
 }
 
-async fn resolve(target: &Target, policy: &Policy) -> io::Result<SocketAddr> {
+/// The addresses to try, in the order the resolver gave them, either family.
+async fn resolve(target: &Target, policy: &Policy) -> io::Result<Vec<SocketAddr>> {
     let (name, port) = match target {
-        Target::Ip(ip, port) => return Ok(SocketAddr::from((*ip, *port))),
+        Target::Ip(ip, port) => return Ok(vec![SocketAddr::new(*ip, *port)]),
         Target::Host(name, port) => (name.as_str(), *port),
     };
-    let mut refused = false;
+    let (mut usable, mut refused) = (Vec::new(), false);
     for addr in tokio::net::lookup_host((name, port)).await? {
-        let IpAddr::V4(ip) = addr.ip() else { continue };
-        if !is_internal(ip) || policy.ip_allowed(ip, port) {
-            return Ok(addr);
+        if !is_internal(addr.ip()) || policy.ip_allowed(addr.ip(), port) {
+            usable.push(addr);
+        } else {
+            refused = true;
         }
-        refused = true;
     }
-    Err(io::Error::other(if refused {
-        "name resolves to an internal address that is not in allow_ip"
-    } else {
-        "name has no ipv4 address"
-    }))
+    match (usable.is_empty(), refused) {
+        (false, _) => Ok(usable),
+        (true, true) => Err(io::Error::other("name resolves to an internal address that is not in allow_ip")),
+        (true, false) => Err(io::Error::other("name has no address")),
+    }
 }
 
 pub(crate) struct Shared {
@@ -178,7 +190,6 @@ where
         .enable_tcp(true)
         .enable_udp(true)
         .enable_icmp(false)
-        .add_ip_filter_fn(|src, dst| src.is_ipv4() && dst.is_ipv4())
         .build()?;
     if let Some(runner) = runner {
         tokio::spawn(runner);
@@ -223,16 +234,16 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
 }
 
 fn is_bare_ip(dst: SocketAddr) -> bool {
-    matches!(dst.ip(), IpAddr::V4(ip) if !fakeip::is_fake(ip))
+    !fakeip::is_fake(dst.ip())
 }
 
 /// The `ssh` rule host that a bare IP stands for, if any. Wildcard rules cannot
 /// match: there would be no name to log in to.
-async fn ssh_host_by_ip(policy: &Policy, ip: Ipv4Addr, port: u16) -> Option<String> {
+async fn ssh_host_by_ip(policy: &Policy, ip: IpAddr, port: u16) -> Option<String> {
     for rule in policy.ssh.iter().filter(|rule| rule.port == port && !rule.host.contains('*')) {
         let matched = if rule.ip.is_empty() {
             let resolved = tokio::net::lookup_host((rule.host.as_str(), port)).await;
-            resolved.is_ok_and(|mut addrs| addrs.any(|addr| addr.ip() == IpAddr::V4(ip)))
+            resolved.is_ok_and(|mut addrs| addrs.any(|addr| addr.ip() == ip))
         } else {
             rule.ip.iter().any(|cidr| cidr.contains(ip))
         };
@@ -250,7 +261,7 @@ async fn by_bare_ip<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst:
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let IpAddr::V4(ip) = dst.ip() else { return };
+    let ip = dst.ip();
     if let Some(name) = ssh_host_by_ip(&shared.policy, ip, dst.port()).await {
         return forward(shared, stream, src, dst.to_string(), Target::Host(name, dst.port())).await;
     }
@@ -297,21 +308,22 @@ where
         && let Some(rule) = shared.policy.ssh_rule(name, *port)
     {
         return match resolve(&target, &shared.policy).await {
-            Ok(addr) => {
+            Ok(addrs) => {
                 let (logger, name) = (shared.clone(), name.clone());
                 let report = {
                     let name = name.clone();
                     move |action: &str, reason: &str| logger.log("ssh", src, &dst, Some(&name), action, reason)
                 };
                 let (host_key, key) = (shared.ssh_host_key.clone(), shared.ssh_keys[rule].clone());
-                ssh::proxy(stream, host_key, key, addr, name, *port, report).await
+                ssh::proxy(stream, host_key, key, addrs, name, *port, report).await
             }
             Err(e) => shared.log("ssh", src, &dst, host, "error", &e.to_string()),
         };
     }
     let connect = async {
-        let addr = resolve(&target, &shared.policy).await?;
-        tokio::net::TcpStream::connect(addr).await
+        let addrs = resolve(&target, &shared.policy).await?;
+        // Tries each address in turn until one connects.
+        tokio::net::TcpStream::connect(&addrs[..]).await
     };
     // Without a limit, an unreachable host holds the client open and never shows up in the log.
     let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
@@ -382,8 +394,10 @@ async fn udp_flow(
 ) {
     let host = host_of(&target);
     let upstream = async {
-        let addr = resolve(&target, &shared.policy).await?;
-        let socket = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+        // shortcut: UDP uses the first address only, try the others if a client meets a dead one
+        let addr = resolve(&target, &shared.policy).await?[0];
+        let any: IpAddr = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+        let socket = tokio::net::UdpSocket::bind((any, 0)).await?;
         socket.connect(addr).await?;
         Ok::<_, io::Error>(socket)
     };
@@ -453,7 +467,7 @@ mod tests {
         let p = policy("[[allow_ip]]\ncidr = \"192.168.1.10\"\nport = 5432");
         assert_eq!(
             decide(sock("192.168.1.10:5432"), &p, &pool),
-            Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10), 5432))
+            Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432))
         );
         assert!(decide(sock("192.168.1.10:22"), &p, &pool).is_err());
         assert!(decide(sock("1.1.1.1:443"), &p, &pool).is_err());
@@ -466,7 +480,7 @@ mod tests {
         assert_eq!(decide_named("Example.com.", 443, &p), Ok(Target::Host("example.com".into(), 443)));
         assert!(decide_named("evil.example", 443, &p).is_err());
         // A literal address is held to allow_ip even when it arrives where a name is expected.
-        assert_eq!(decide_named("192.168.1.10", 5432, &p), Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10), 5432)));
+        assert_eq!(decide_named("192.168.1.10", 5432, &p), Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432)));
         assert!(decide_named("192.168.1.10", 22, &p).is_err());
         assert!(decide_named("1.1.1.1", 443, &p).is_err());
         assert!(decide_named("::1", 443, &p).is_err());
@@ -476,10 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_is_denied() {
-        let pool = FakeIpPool::default();
-        let p = policy("[[allow_ip]]\ncidr = \"0.0.0.0/0\"");
-        assert!(decide(sock("[2001:db8::1]:443"), &p, &pool).is_err());
+    fn ipv6_stand_in_maps_back_and_literals_need_allow_ip() {
+        let mut pool = FakeIpPool::default();
+        let ip = pool.assign_v6("example.com");
+        let got = decide(SocketAddr::from((ip, 443)), &Policy::default(), &pool);
+        assert_eq!(got, Ok(Target::Host("example.com".into(), 443)));
+
+        let p = policy("[[allow_ip]]\ncidr = \"2001:db8::/32\"");
+        assert_eq!(decide(sock("[2001:db8::1]:443"), &p, &pool), Ok(Target::Ip("2001:db8::1".parse().unwrap(), 443)));
+        assert!(decide(sock("[2001:4860::1]:443"), &p, &pool).is_err());
+        assert!(decide(sock("[2001:db8::1]:443"), &policy("[[allow_ip]]\ncidr = \"0.0.0.0/0\""), &pool).is_err());
+        assert_eq!(decide_named("[2001:db8::1]", 443, &p), Ok(Target::Ip("2001:db8::1".parse().unwrap(), 443)));
     }
 
     #[test]
@@ -487,16 +508,19 @@ mod tests {
         for ip in ["127.0.0.1", "10.1.2.3", "192.168.0.1", "172.16.0.1", "169.254.169.254", "0.0.0.0", "198.18.0.1"] {
             assert!(is_internal(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "140.82.112.3", "172.32.0.1"] {
+        for ip in ["::1", "::", "fe80::1", "fd00::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "2001:2::1"] {
+            assert!(is_internal(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "140.82.112.3", "172.32.0.1", "2001:4860:4860::8888", "2606:4700::1"] {
             assert!(!is_internal(ip.parse().unwrap()), "{ip}");
         }
     }
 
     #[tokio::test]
     async fn literal_target_resolves_without_dns() {
-        let target = Target::Ip(Ipv4Addr::new(192, 168, 1, 10), 5432);
-        let addr = resolve(&target, &Policy::default()).await.unwrap();
-        assert_eq!(addr, sock("192.168.1.10:5432"));
+        let target = Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432);
+        let addrs = resolve(&target, &Policy::default()).await.unwrap();
+        assert_eq!(addrs, vec![sock("192.168.1.10:5432")]);
     }
 
     #[tokio::test]
@@ -504,7 +528,55 @@ mod tests {
         let target = Target::Host("localhost".into(), 8080);
         assert!(resolve(&target, &Policy::default()).await.is_err());
         let p = policy("[[allow_ip]]\ncidr = \"127.0.0.1\"");
-        assert_eq!(resolve(&target, &p).await.unwrap(), sock("127.0.0.1:8080"));
+        // localhost also resolves to ::1, which allow_ip does not list, so only 127.0.0.1 is kept.
+        assert_eq!(resolve(&target, &p).await.unwrap(), vec![sock("127.0.0.1:8080")]);
+    }
+
+    /// An IPv6 TCP SYN from `src` to `dst`, with a valid checksum.
+    fn syn6(src: Ipv6Addr, dst: Ipv6Addr, sport: u16, dport: u16) -> Vec<u8> {
+        let mut tcp = Vec::new();
+        tcp.extend(sport.to_be_bytes());
+        tcp.extend(dport.to_be_bytes());
+        tcp.extend(1000u32.to_be_bytes()); // seq
+        tcp.extend(0u32.to_be_bytes()); // ack
+        tcp.extend([0x50, 0x02]); // 20-byte header, SYN
+        tcp.extend(65535u16.to_be_bytes());
+        tcp.extend([0, 0, 0, 0]); // checksum, urgent
+        let mut sum: u32 = 0;
+        let mut add = |b: &[u8]| b.chunks(2).for_each(|c| sum += u32::from(c[0]) << 8 | u32::from(c[1]));
+        add(&src.octets());
+        add(&dst.octets());
+        add(&(tcp.len() as u32).to_be_bytes());
+        add(&[0, 0, 0, 6]);
+        add(&tcp);
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        tcp[16..18].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        let mut ip = vec![0x60, 0, 0, 0];
+        ip.extend((tcp.len() as u16).to_be_bytes());
+        ip.extend([6, 64]);
+        ip.extend(src.octets());
+        ip.extend(dst.octets());
+        ip.extend(tcp);
+        ip
+    }
+
+    #[tokio::test]
+    async fn ipv6_tcp_handshake_is_answered() {
+        use futures::{SinkExt, StreamExt};
+        let (router_side, client_side) = tokio::io::duplex(1 << 16);
+        tokio::spawn(run(router_side, "t".into(), Policy::default()));
+        let mut wire = Framed::new(client_side, LengthDelimitedCodec::new());
+        let (src, dst): (Ipv6Addr, Ipv6Addr) = ("fd00::2".parse().unwrap(), "2001:db8::1".parse().unwrap());
+        wire.send(Bytes::from(syn6(src, dst, 40000, 443))).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), wire.next()).await;
+        let reply = reply.expect("no reply to an IPv6 SYN").unwrap().unwrap();
+        assert_eq!(reply[0] >> 4, 6, "an IPv6 packet");
+        assert_eq!(reply[6], 6, "carrying TCP");
+        assert_eq!(&reply[8..24], &dst.octets(), "from the address the client called");
+        assert_eq!(&reply[24..40], &src.octets());
+        assert_eq!(reply[40 + 13] & 0x12, 0x12, "SYN and ACK set");
     }
 
     #[test]

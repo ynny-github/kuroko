@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 #[derive(Deserialize, Default, Debug)]
 #[serde(deny_unknown_fields)]
@@ -79,25 +79,35 @@ pub struct AllowIp {
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(try_from = "String")]
 pub struct Cidr {
-    addr: Ipv4Addr,
+    addr: IpAddr,
     len: u8,
 }
 
 impl TryFrom<String> for Cidr {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
-        let (addr, len) = s.split_once('/').unwrap_or((&s, "32"));
-        let addr = addr.parse().map_err(|_| format!("invalid IPv4 address: {s}"))?;
-        let len = len.parse().ok().filter(|l| *l <= 32);
+        let (addr, len) = s.split_once('/').map_or((s.as_str(), None), |(a, l)| (a, Some(l)));
+        let addr: IpAddr = addr.parse().map_err(|_| format!("invalid IP address: {s}"))?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let len = len.map_or(Some(max), |l| l.parse().ok().filter(|l| *l <= max));
         let len = len.ok_or_else(|| format!("invalid prefix length: {s}"))?;
         Ok(Cidr { addr, len })
     }
 }
 
 impl Cidr {
-    pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        let mask = u32::MAX.checked_shl(32 - self.len as u32).unwrap_or(0);
-        u32::from(ip) & mask == u32::from(self.addr) & mask
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = u32::MAX.checked_shl(32 - self.len as u32).unwrap_or(0);
+                u32::from(ip) & mask == u32::from(net) & mask
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = u128::MAX.checked_shl(128 - self.len as u32).unwrap_or(0);
+                u128::from(ip) & mask == u128::from(net) & mask
+            }
+            _ => false,
+        }
     }
 }
 
@@ -127,7 +137,7 @@ impl Policy {
         self.ssh.iter().position(|rule| rule.port == port && matches(&rule.host, name))
     }
 
-    pub fn ip_allowed(&self, ip: Ipv4Addr, port: u16) -> bool {
+    pub fn ip_allowed(&self, ip: IpAddr, port: u16) -> bool {
         self.allow_ip
             .iter()
             .any(|rule| rule.cidr.contains(ip) && rule.port.is_none_or(|p| p == port))
@@ -137,6 +147,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     fn policy(toml: &str) -> Policy {
         toml::from_str(toml).unwrap()
@@ -159,7 +170,7 @@ mod tests {
     fn empty_policy_denies_no_host_and_allows_no_ip() {
         let p = Policy::default();
         assert!(!p.host_denied("example.com"));
-        assert!(!p.ip_allowed(Ipv4Addr::new(1, 1, 1, 1), 443));
+        assert!(!p.ip_allowed(Ipv4Addr::new(1, 1, 1, 1).into(), 443));
     }
 
     #[test]
@@ -173,11 +184,11 @@ mod tests {
             cidr = "10.0.0.7"
             "#,
         );
-        assert!(p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10), 5432));
-        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10), 22));
-        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 2, 10), 5432));
-        assert!(p.ip_allowed(Ipv4Addr::new(10, 0, 0, 7), 22));
-        assert!(!p.ip_allowed(Ipv4Addr::new(10, 0, 0, 8), 22));
+        assert!(p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10).into(), 5432));
+        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10).into(), 22));
+        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 2, 10).into(), 5432));
+        assert!(p.ip_allowed(Ipv4Addr::new(10, 0, 0, 7).into(), 22));
+        assert!(!p.ip_allowed(Ipv4Addr::new(10, 0, 0, 8).into(), 22));
     }
 
     #[test]
@@ -224,7 +235,7 @@ mod tests {
         assert_eq!(p.ssh_host_key, None);
         assert!(!p.sniff && p.ssh[0].ip.is_empty());
         let p = policy("sniff = true\n[[ssh]]\nhost = \"github.com\"\nip = [\"140.82.112.0/20\"]");
-        assert!(p.sniff && p.ssh[0].ip[0].contains(Ipv4Addr::new(140, 82, 121, 4)));
+        assert!(p.sniff && p.ssh[0].ip[0].contains(Ipv4Addr::new(140, 82, 121, 4).into()));
         let p = policy("ssh_host_key.file = \"/keys/host\"");
         assert_eq!(p.ssh_host_key, Some(KeySource::File("/keys/host".into())));
     }
@@ -232,8 +243,15 @@ mod tests {
     #[test]
     fn cidr_edges() {
         let all = Cidr::try_from("0.0.0.0/0".to_string()).unwrap();
-        assert!(all.contains(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(all.contains(Ipv4Addr::new(8, 8, 8, 8).into()));
         assert!(Cidr::try_from("1.2.3.4/33".to_string()).is_err());
+        let v6 = Cidr::try_from("2001:db8::/32".to_string()).unwrap();
+        assert!(v6.contains("2001:db8:1::5".parse().unwrap()));
+        assert!(!v6.contains("2001:db9::1".parse().unwrap()));
+        assert!(!v6.contains("1.2.3.4".parse().unwrap()), "families never match each other");
+        assert!(Cidr::try_from("::1".to_string()).unwrap().contains("::1".parse().unwrap()));
+        assert!(Cidr::try_from("::/0".to_string()).unwrap().contains("2001::1".parse().unwrap()));
+        assert!(Cidr::try_from("::1/129".to_string()).is_err());
         assert!(Cidr::try_from("nope".to_string()).is_err());
     }
 

@@ -69,14 +69,14 @@ impl client::Handler for Upstream {
 }
 
 async fn login(
-    addr: SocketAddr,
+    addrs: &[SocketAddr],
     host: &str,
     port: u16,
     user: &str,
     key: Option<Arc<PrivateKey>>,
 ) -> Result<client::Handle<Upstream>, String> {
     let handler = Upstream { host: host.to_string(), port };
-    let mut upstream = client::connect(Arc::new(client::Config::default()), addr, handler)
+    let mut upstream = client::connect(Arc::new(client::Config::default()), addrs, handler)
         .await
         .map_err(|e| format!("upstream ssh: {e}"))?;
     let rsa_hash = upstream.best_supported_rsa_hash().await.ok().flatten().flatten();
@@ -102,7 +102,7 @@ async fn login(
 }
 
 struct Client<F> {
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     host: String,
     port: u16,
     key: Option<Arc<PrivateKey>>,
@@ -114,7 +114,7 @@ impl<F: Fn(&str, &str) + Send> Client<F> {
     /// Whatever the client offers is accepted: it is identified by the packet channel
     /// it arrived on, and the credential that matters is the router's own.
     async fn authenticate(&mut self, user: &str) -> Result<Auth, russh::Error> {
-        let attempt = login(self.addr, &self.host, self.port, user, self.key.clone());
+        let attempt = login(&self.addrs, &self.host, self.port, user, self.key.clone());
         let result = match tokio::time::timeout(LOGIN_TIMEOUT, attempt).await {
             Ok(result) => result,
             Err(_) => Err("upstream ssh: login timed out".into()),
@@ -234,14 +234,15 @@ async fn relay(mut client: Channel<server::Msg>, mut upstream: Channel<client::M
     let _ = client.close().await;
 }
 
-/// Serves one client SSH connection, logging in to `addr` as the user the client names.
+/// Serves one client SSH connection, logging in to the first of `addrs` that answers,
+/// as the user the client names.
 /// `key` is the login key, or None to use the ssh-agent.
 /// `report(action, reason)` is called once with the outcome of that login.
 pub async fn proxy<S, F>(
     stream: S,
     host_key: PrivateKey,
     key: Option<Arc<PrivateKey>>,
-    addr: SocketAddr,
+    addrs: Vec<SocketAddr>,
     host: String,
     port: u16,
     report: F,
@@ -251,7 +252,7 @@ where
     F: Fn(&str, &str) + Send + 'static,
 {
     let config = Arc::new(server::Config { keys: vec![host_key], ..Default::default() });
-    let handler = Client { addr, host, port, key, upstream: None, report };
+    let handler = Client { addrs, host, port, key, upstream: None, report };
     if let Ok(session) = server::run_stream(config, stream, handler).await {
         let _ = session.await;
     }

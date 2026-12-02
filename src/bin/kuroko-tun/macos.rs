@@ -28,6 +28,11 @@ const ANCHOR: &str = "com.apple/kuroko";
 // A private point-to-point pair for the interface.
 const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
 const PEER: &str = "10.209.0.2";
+// IPv6 packets reach the TUN only once it has an IPv6 address of its own (tested on 26.5).
+const ADDRESS6: &str = "fd00:209::1";
+/// Where --all points the host's name resolution: it is routed into the TUN, where the proxy answers.
+const RESOLVER: &str = PEER;
+const SAVED_DNS: &str = "/var/db/kuroko-tun.dns";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// The pf rules for one state of the carrier. Steered traffic is blocked unless
@@ -37,17 +42,28 @@ pub fn rules(steer: &Steer, tun: Option<&str>, proxy: Option<SocketAddr>) -> Str
         Steer::User(name) => format!(" user {name}"),
         Steer::All => String::new(),
     };
-    let mut rules = String::new();
+    // Replies to connections that came in are outbound packets; a state made here
+    // lets them through untouched. Ingress is not steered (see ADR 0004).
+    let mut rules = format!("pass in quick proto {{ tcp udp }} from any to any{who} keep state\n");
+    if let Steer::All = steer {
+        // Traffic that never leaves the local network, and that the proxy cannot carry.
+        rules += "pass out quick inet proto udp from any port 68 to any port 67\n";
+        rules += "pass out quick inet from any to { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 }\n";
+        rules += "pass out quick inet6 from any to ff00::/8\n";
+    }
     if let (Steer::All, Some(proxy)) = (steer, proxy) {
         // With --all the carrier's own connection to the proxy is steered traffic too.
-        rules += &format!("pass out quick inet proto tcp from any to {} port {}\n", proxy.ip(), proxy.port());
+        rules += &format!("pass out quick proto tcp from any to {} port {}\n", proxy.ip(), proxy.port());
     }
+    // A link-local peer is tied to its own interface: macOS drops a reply that comes
+    // back through the TUN (tested on 26.5), so it cannot be carried and is refused.
+    rules += &format!("block return-icmp6 out quick inet6 proto {{ tcp udp }} from any to fe80::/10{who}\n");
     if let Some(tun) = tun {
         rules += &format!("pass out quick route-to ({tun} {PEER}) inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
+        rules += &format!("pass out quick route-to {tun} inet6 proto {{ tcp udp }} from any to ! ::1{who}\n");
     }
     // shortcut: no IPv4 block form fails a local connect at once (tested on macOS 26.5), so blocked IPv4 times out; answer from the TUN if that wait matters
     rules += &format!("block return out quick inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
-    // The proxy handles IPv4 only, so IPv6 is refused whether joined or not; ICMPv6 makes clients fall back to IPv4 at once.
     rules += &format!("block return-icmp6 out quick inet6 proto {{ tcp udp }} from any to ! ::1{who}\n");
     rules
 }
@@ -118,6 +134,7 @@ pub async fn daemon(steer: Steer) -> Result<(), String> {
     config.address(ADDRESS).destination(PEER.parse::<std::net::Ipv4Addr>().unwrap()).netmask((255, 255, 255, 252)).up();
     let device = tun::create_as_async(&config).map_err(|e| format!("tun: {e}"))?;
     let tun_name = tun::AbstractDevice::tun_name(&*device).map_err(|e| format!("tun: {e}"))?;
+    run("/sbin/ifconfig", &[&tun_name, "inet6", ADDRESS6, "prefixlen", "64"])?;
     let tun = Arc::new(tokio::sync::Mutex::new(device.into_framed()));
 
     let _ = fs::remove_file(SOCKET);
@@ -242,12 +259,54 @@ fn is_root() -> bool {
     Command::new("/usr/bin/id").arg("-u").output().is_ok_and(|o| o.stdout == b"0\n")
 }
 
-fn launchctl(args: &[&str]) -> Result<(), String> {
-    let out = Command::new("/bin/launchctl").args(args).output().map_err(|e| format!("launchctl: {e}"))?;
+fn run(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program).args(args).output().map_err(|e| format!("{program}: {e}"))?;
     if !out.status.success() {
-        return Err(format!("launchctl {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("{program} {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn launchctl(args: &[&str]) -> Result<(), String> {
+    run("/bin/launchctl", args).map(|_| ())
+}
+
+/// The enabled network services, as `networksetup` names them.
+fn network_services() -> Result<Vec<String>, String> {
+    let listed = run("/usr/sbin/networksetup", &["-listallnetworkservices"])?;
+    // The first line is a notice; a leading '*' marks a disabled service.
+    Ok(listed.lines().skip(1).filter(|l| !l.starts_with('*') && !l.is_empty()).map(str::to_string).collect())
+}
+
+/// --all: sends the host's name resolution to the proxy. The previous servers are
+/// saved once, so a second setup does not save our own setting as the original.
+/// The setting overrides what DHCP hands out, and stays across reboots until uninstall.
+fn point_dns_at_proxy() -> Result<(), String> {
+    let services = network_services()?;
+    if !std::path::Path::new(SAVED_DNS).exists() {
+        let mut saved = String::new();
+        for service in &services {
+            let current = run("/usr/sbin/networksetup", &["-getdnsservers", service])?;
+            let servers: Vec<&str> = current.split_whitespace().filter(|s| s.parse::<std::net::IpAddr>().is_ok()).collect();
+            saved += &format!("{service}\t{}\n", if servers.is_empty() { "Empty".to_string() } else { servers.join(" ") });
+        }
+        fs::write(SAVED_DNS, saved).map_err(|e| format!("{SAVED_DNS}: {e}"))?;
+    }
+    for service in &services {
+        run("/usr/sbin/networksetup", &["-setdnsservers", service, RESOLVER])?;
     }
     Ok(())
+}
+
+fn restore_dns() -> Result<(), String> {
+    let Ok(saved) = fs::read_to_string(SAVED_DNS) else { return Ok(()) };
+    for line in saved.lines() {
+        let Some((service, servers)) = line.split_once('\t') else { continue };
+        let mut args = vec!["-setdnsservers", service];
+        args.extend(servers.split_whitespace());
+        run("/usr/sbin/networksetup", &args)?;
+    }
+    fs::remove_file(SAVED_DNS).map_err(|e| format!("{SAVED_DNS}: {e}"))
 }
 
 fn plist(steer: &Steer) -> String {
@@ -305,6 +364,11 @@ pub async fn setup(steer: Steer, yes: bool) -> Result<(), String> {
     let invitation = crate::read_invitation()?;
 
     let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
+    match steer {
+        // Name lookups go out from a shared system service, so only --all can steer them (ADR 0005).
+        Steer::All => point_dns_at_proxy()?,
+        Steer::User(_) => restore_dns()?,
+    }
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all("/usr/local/libexec").map_err(|e| e.to_string())?;
     fs::copy(&me, BIN).map_err(|e| format!("{BIN}: {e}"))?;
@@ -329,6 +393,7 @@ pub fn uninstall() -> Result<(), String> {
     let _ = launchctl(&["bootout", &format!("system/{LABEL}")]);
     pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
     release_pf();
+    restore_dns()?;
     for path in [PLIST, BIN, SOCKET] {
         let _ = fs::remove_file(path);
     }
@@ -349,10 +414,23 @@ mod tests {
     }
 
     #[test]
+    fn replies_to_incoming_connections_get_a_state_first() {
+        for steer in [Steer::User("agent".into()), Steer::All] {
+            let r = rules(&steer, Some("utun4"), None);
+            assert!(r.starts_with("pass in quick proto { tcp udp } from any to any"), "{r}");
+            assert!(r.lines().next().unwrap().ends_with("keep state"));
+        }
+        assert!(!rules(&Steer::User("agent".into()), None, None).contains("port 67"), "--user leaves DHCP to root anyway");
+    }
+
+    #[test]
     fn joined_routes_before_blocking() {
         let r = rules(&Steer::User("agent".into()), Some("utun4"), None);
         let route = r.find("route-to (utun4 10.209.0.2)").unwrap();
-        assert!(route < r.find("block").unwrap(), "pf takes the first quick match, so routing must come first");
+        assert!(route < r.find("block return out").unwrap(), "pf takes the first quick match, so routing must come first");
+        let route6 = r.find("route-to utun4 inet6").unwrap();
+        assert!(r.find("to fe80::/10").unwrap() < route6, "link-local is refused before IPv6 is routed");
+        assert!(route6 < r.find("block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1").unwrap());
         assert!(!r.contains("pass out quick inet proto tcp from any to"), "--user needs no hole for the proxy");
     }
 
@@ -360,7 +438,11 @@ mod tests {
     fn all_lets_the_carrier_reach_the_proxy_and_steers_everyone() {
         let proxy: SocketAddr = "192.168.64.1:7000".parse().unwrap();
         let r = rules(&Steer::All, Some("utun4"), Some(proxy));
-        assert!(r.starts_with("pass out quick inet proto tcp from any to 192.168.64.1 port 7000\n"));
+        assert!(r.contains("pass out quick proto tcp from any to 192.168.64.1 port 7000\n"));
+        assert!(r.contains("pass out quick inet6 from any to ff00::/8"), "IPv6 multicast must not be steered");
+        assert!(r.contains("port 68 to any port 67"), "DHCP must not be steered");
+        assert!(r.contains("224.0.0.0/4"), "multicast must not be steered");
+        assert!(r.find("port 67").unwrap() < r.find("route-to").unwrap());
         assert!(!r.contains(" user "));
     }
 
