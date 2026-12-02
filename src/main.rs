@@ -1,43 +1,69 @@
+use kuroko::join::Invitation;
 use kuroko::policy::Config;
+use kuroko::state::{INVITATION_TTL, State, check_name, unix_now};
+use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: kuroko <config.toml> [client] [--listen <address:port>]
+const USAGE: &str = "usage:
+  kuroko serve <config.toml>                      run the proxy
+  kuroko invite <config.toml> <client> [address]  print a one-time invitation for <client>
+  kuroko revoke <config.toml> <client>            end <client>'s membership
 
-By default: reads IP packets from stdin and writes them to stdout, each prefixed
-with its length (4 bytes, big-endian). kuroko-tun feeds it this way from a TUN.
-With --listen: serves SOCKS5 and HTTP CONNECT on that address.";
+State (the proxy's key, invitations, joined clients) lives in state/ next to the config.
+[address] is where the client reaches the proxy; it defaults to the config's listen.";
+
+const DEFAULT_LISTEN: &str = "127.0.0.1:7000";
+
+fn load(path: &str) -> Result<(Config, State), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let config: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    for name in config.client.keys() {
+        check_name(name).map_err(|e| format!("{path}: {e}"))?;
+    }
+    let dir = Path::new(path).parent().unwrap_or(Path::new(".")).join("state");
+    let state = State::open(&dir).map_err(|e| e.to_string())?;
+    Ok((config, state))
+}
 
 async fn run() -> Result<(), String> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let listen = match args.iter().position(|a| a == "--listen") {
-        Some(i) if i + 1 < args.len() => Some(args.drain(i..=i + 1).nth(1).unwrap()),
-        Some(_) => return Err(USAGE.into()),
-        None => None,
-    };
-    if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.starts_with('-')) {
-        return Err(USAGE.into());
-    }
-    let path = args.remove(0);
-    let client = args.pop().unwrap_or_else(|| "default".into());
-
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
-    let mut config: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let policy = config
-        .client
-        .remove(&client)
-        .ok_or_else(|| format!("{path}: no [client.{client}] section"))?;
-
-    let served = match listen {
-        Some(address) => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["serve", config] => {
+            let (config, state) = load(config)?;
+            let address = config.listen.clone().unwrap_or_else(|| DEFAULT_LISTEN.into());
             let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("{address}: {e}"))?;
-            kuroko::proxy::serve(listener, client, policy).await
+            kuroko::serve::serve(listener, state, config).await.map_err(|e| e.to_string())
         }
-        None => {
-            let io = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-            kuroko::router::run(io, client, policy).await
+        ["invite", config, name] | ["invite", config, name, _] => {
+            let (config_parsed, state) = load(config)?;
+            if !config_parsed.client.contains_key(name) {
+                return Err(format!("{config}: no [client.{name}] section"));
+            }
+            let address = match args.get(3) {
+                Some(address) => address.to_string(),
+                None => config_parsed.listen.unwrap_or_else(|| DEFAULT_LISTEN.into()),
+            };
+            if address.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_unspecified()) {
+                return Err(format!("{address} is not an address a client can reach; pass one as [address]"));
+            }
+            let proxy_id = state.proxy_identity().map_err(|e| e.to_string())?.id;
+            let secret = state.invite(name, unix_now()).map_err(|e| e.to_string())?;
+            eprintln!("one-time invitation for {name}, valid for {} minutes:", INVITATION_TTL / 60);
+            println!("{}", Invitation { address, proxy_id, secret });
+            Ok(())
         }
-    };
-    served.map_err(|e| e.to_string())
+        ["revoke", config, name] => {
+            let (_, state) = load(config)?;
+            match state.revoke(name).map_err(|e| e.to_string())? {
+                true => eprintln!("revoked {name}; a live connection ends within seconds"),
+                false => eprintln!("{name} had not joined"),
+            }
+            Ok(())
+        }
+        _ => Err(USAGE.into()),
+    }
 }
 
 #[tokio::main]

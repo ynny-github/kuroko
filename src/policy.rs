@@ -5,6 +5,8 @@ use std::net::Ipv4Addr;
 #[derive(Deserialize, Default, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// Where `kuroko serve` accepts clients. Defaults to 127.0.0.1:7000.
+    pub listen: Option<String>,
     #[serde(default)]
     pub client: HashMap<String, Policy>,
 }

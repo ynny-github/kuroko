@@ -122,9 +122,6 @@ impl Shared {
         Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys }))
     }
 
-    pub(crate) fn policy(&self) -> &Policy {
-        &self.policy
-    }
 
     fn decide(&self, dst: SocketAddr) -> Result<Target, &'static str> {
         decide(dst, &self.policy, &self.pool.lock().unwrap())
@@ -169,7 +166,14 @@ pub async fn run<T>(io: T, client: String, policy: Policy) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let shared = Shared::new(client, policy)?;
+    run_with(io, Shared::new(client, policy)?).await
+}
+
+/// `run` for a client whose rules and keys are already loaded.
+pub(crate) async fn run_with<T>(io: T, shared: Arc<Shared>) -> io::Result<()>
+where
+    T: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (stack, runner, udp, tcp) = StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)

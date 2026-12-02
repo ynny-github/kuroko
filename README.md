@@ -1,60 +1,60 @@
 # kuroko
 
-エージェントが動く環境の通信をすべて受け取り、宛先ごとに通すか拒否するかを決める router です。
-OS 固有の機能は使いません。通信を kuroko まで運ぶ仕組み(VM の NIC、TUN など)は含みません。
+AI エージェントが動く環境(client)に秘密情報を置かずに、認証の必要な通信を行えるようにする proxy です。
+client の通信をすべて受け取り、宛先ごとに通すか拒否するかを決め、必要な secret を proxy の側で挿入します。
+用語は [GLOSSARY.md](GLOSSARY.md)、要件は [docs/requirements.md](docs/requirements.md) にあります。
 
 ## 動かし方
 
 ```sh
 mise install
 mise exec -- cargo build --release
-target/release/kuroko config.toml [client]
 ```
 
-入口は 2 種類あります。判定の規則と記録は共通です。
+実行ファイルは 2 つです。
 
-### proxy として待ち受ける
+- `kuroko`: proxy。常駐して client を受け、判定し、secret を挿入する。一般ユーザーで動かす。
+- `kuroko-tun`: client の側で TUN を作り、招待で proxy に参加して、パケットを運ぶ。root が必要。設定も secret も持たない。
+
+### proxy を動かす
 
 ```sh
-target/release/kuroko config.toml [client] --listen 127.0.0.1:1080
+kuroko serve /path/to/kuroko.toml
 ```
 
-指定したアドレスで SOCKS5 と HTTP の CONNECT を受けます。エージェント側は proxy として指定します。
+設定の `listen`(既定 `127.0.0.1:7000`)で、client からの TLS の接続を待ち受けます。
+proxy の鍵、招待、参加の記録は、設定ファイルの隣の `state/` に置きます。このフォルダーは proxy を動かすユーザーだけが読み書きできる権限(`chmod 700`)でなければなりません。
+
+### client を参加させる
+
+proxy の側で、client の名前を指定して招待を出します。名前は設定の `[client.<名前>]` に書いておきます。
+招待は 5 分間有効で、1 回だけ使えます。
 
 ```sh
-export HTTPS_PROXY=http://127.0.0.1:1080 ALL_PROXY=socks5h://127.0.0.1:1080
+kuroko invite /path/to/kuroko.toml agent-mac [address]
 ```
 
-```
-# ~/.ssh/config
-Host *
-    ProxyCommand nc -X connect -x 127.0.0.1:1080 %h %p
-```
-
-- 宛先はエージェントが要求の中で名前か IP で指定します。名前は拒否リストと、IP は `allow_ip` と照合します。
-- kuroko 自身は通信を止めません。エージェントが kuroko を通さずに外へ出られないようにするのは、OS のファイアウォールの役目です(macOS の pf、Windows のファイアウォール、Linux の nftables で、エージェントのユーザーの外向き通信を loopback 以外すべて拒否する)。
-- このポートにつないだものは、すべてその client として扱います。同じマシンの他のユーザーからも届く点に注意してください。
-- `http://` の URL をそのまま中継する方式(CONNECT を使わない proxy)と、SOCKS5 の UDP には対応していません。
-
-### TUN で受け取る
-
-TUN を作る役と、判定や鍵を扱う役は、別の実行ファイルです。
-
-- `kuroko-tun`: TUN インターフェースを作り、パケットをそのまま運ぶだけ。root が必要。設定も鍵も持たない。
-- `kuroko`: 運ばれてきたパケットを受けて判定する。一般ユーザーで、別のマシンでも動かせる。
-
-`kuroko-tun` は `--` の後に書いたコマンドを起動し、その標準入出力にパケットを流します。
+`[address]` は client から proxy に届くアドレスで、省略すると `listen` を使います。
+client の側で、招待を標準入力から渡して参加します。招待はコマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
 
 ```sh
-# 同じマシンの別ユーザーで router を動かす
-sudo kuroko-tun -- sudo -u router kuroko /path/to/config.toml
-
-# 別のマシンで router を動かす(鍵と設定はそのマシンにだけ置く)
-sudo kuroko-tun -- sudo -u me ssh router-host kuroko /path/to/config.toml
+sudo kuroko-tun join            # 招待を尋ねられるので貼り付ける
+kuroko invite kuroko.toml agent-mac | sudo kuroko-tun join   # 同じマシンなら直接渡せる
 ```
 
-起動時にインターフェース名とゲートウェイのアドレスを標準エラーに出します。エージェント側の設定は要りませんが、エージェントの通信を TUN へ向ける経路の設定は OS の側で行います。`kuroko-tun` は経路を変更しません。
-`kuroko-tun` 自身と、それが起動したコマンドの通信が TUN に戻らないようにしてください。下の例のようにユーザーを条件にすれば、エージェント以外のユーザーの通信は対象になりません。
+- client の鍵はメモリの上だけにあり、`kuroko-tun` が終わると消えます。終わった後は、招待からやり直します。
+- 接続が切れても、`kuroko-tun` は動いている限り同じ鍵で接続し直します。proxy を再起動しても参加は続きます。
+- 最後の接続から 24 時間たった参加は無効になります。同じ名前で新しく参加すると、古いほうは無効になります。
+- 参加を取り消すと、接続中のものも数秒で切れます。
+
+```sh
+kuroko revoke /path/to/kuroko.toml agent-mac
+```
+
+### client の通信を TUN に向ける
+
+起動時に `kuroko-tun` がインターフェース名とゲートウェイのアドレスを標準エラーに出します。エージェントの通信を TUN へ向ける経路の設定は、OS の側で行います。`kuroko-tun` は経路を変更しません。
+`kuroko-tun` 自身の通信が TUN に戻らないようにしてください。下の例のようにユーザーを条件にすれば、エージェント以外のユーザーの通信は対象になりません。
 
 macOS で特定のユーザーの通信だけを向ける pf の規則の例です(`utun5` は起動時に表示された名前に、`agent` は対象のユーザーに置き換える)。`/etc/pf.conf` は書き換えず、既存の `com.apple/*` の下に読み込みます。
 
@@ -76,28 +76,25 @@ kuroko は IPv6 を扱わないので、2 行目で対象のユーザーの IPv6
 エージェントの名前解決が kuroko を通らない環境(同じマシンの別ユーザーなど)では、接続は本物の IP 宛てに届きます。その場合は `sniff` を有効にします。
 
 ```toml
-[client.default]
+[client.agent-mac]
 sniff = true
 
-[[client.default.ssh]]
+[[client.agent-mac.ssh]]
 host = "github.com"
 ip = ["140.82.112.0/20"]   # この範囲への 22 番を github.com とみなす。省略すると host をその場で名前解決して照合する
 ```
 
-- `sniff = true` のとき、IP 宛ての接続は最初の数バイトからホスト名を読みます(TLS の SNI、HTTP の Host)。読めた名前を、名前で指定された接続と同じに扱います。エージェントが選んだ IP は使わず、kuroko が自分で名前解決した先につなぎます。
+- `sniff = true` のとき、IP 宛ての接続は最初の数バイトからホスト名を読みます(TLS の SNI、HTTP の Host)。読めた名前を、名前で指定された接続と同じに扱います。client が選んだ IP は使わず、kuroko が自分で名前解決した先につなぎます。
 - ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない)は、`allow_ip` か `ssh` の規則に一致しなければ拒否します。
 - SSH には読めるホスト名がないので、`ssh` の規則の `ip`(なければ `host` の名前解決の結果)と宛先の IP を照合します。
 
-### パケットを受け取る
-
-`--listen` を付けないと、標準入力から IP パケットを読み、標準出力へ IP パケットを書きます。
-パケットは 1 つずつ、先頭に長さ(4 バイト、ビッグエンディアン)を付けて並べます。
 判定の記録は、1 件につき 1 行の JSON で標準エラーに出ます。
-`client` を省略すると `default` を使います。
 
 ## 設定
 
 ```toml
+listen = "127.0.0.1:7000"   # 省略可
+
 [client.default.dns]
 deny = ["evil.example.com", "*.tracker.example"]
 
@@ -173,11 +170,11 @@ ssh_host_key.file = "/path/to/kuroko_host_key"   # key と同じく command も�
 mise exec -- cargo test
 ```
 
-単体テストだけがあります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
+単体テストのほかに、同じプロセスの中で proxy と client を立てて、参加の成功と拒否を本物の TLS で確かめるテスト(`tests/join.rs`)があります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
 
 ## curl で試す
 
-`examples/socks.rs` は手で試すための道具です。SOCKS5 で受けた接続を IP パケットに変えて router に流します。
+`examples/socks.rs` は手で試すための道具です。SOCKS5 で受けた接続を IP パケットに変えて、参加の手順を通さずに直接 router に流します。
 
 ```sh
 mise exec -- cargo run --example socks -- config.toml
