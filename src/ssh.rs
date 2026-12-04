@@ -1,7 +1,7 @@
 //! Terminates a client's SSH connection and re-opens it upstream with keys from the
 //! router's ssh-agent, so the client environment never holds a credential.
 
-use crate::policy::KeySource;
+use crate::policy::{KeySource, SecretSource};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, check_known_hosts, decode_secret_key};
 use russh::server::{Auth, ChannelOpenHandle, Session};
@@ -30,18 +30,8 @@ pub fn host_key(source: Option<&KeySource>) -> Result<PrivateKey, String> {
 pub fn load_key(source: &KeySource) -> Result<Option<Arc<PrivateKey>>, String> {
     let text = match source {
         KeySource::Agent => return Ok(None),
-        KeySource::File(path) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
-        KeySource::Command(argv) => {
-            let (program, args) = argv.split_first().ok_or("ssh key command is empty")?;
-            let output = std::process::Command::new(program)
-                .args(args)
-                .output()
-                .map_err(|e| format!("{program}: {e}"))?;
-            if !output.status.success() {
-                return Err(format!("{program}: {}", String::from_utf8_lossy(&output.stderr).trim()));
-            }
-            String::from_utf8(output.stdout).map_err(|_| format!("{program}: output is not text"))?
-        }
+        KeySource::File(path) => SecretSource::File(path.clone()).read()?,
+        KeySource::Command(argv) => SecretSource::Command(argv.clone()).read()?,
     };
     // No passphrase support: an encrypted key fails here, at startup.
     let key = decode_secret_key(&text, None).map_err(|e| format!("ssh key: {e}"))?;

@@ -121,6 +121,33 @@ port = 5432              # 省略するとすべてのポート
 - 拒否した TCP は、受けた直後に閉じます。
 - UDP の中継は、60 秒通信がなければ終了します。
 
+## HTTPS の要求に secret を挿入する
+
+```toml
+[[client.agent-mac.http]]
+host = "api.github.com"          # *.example.com も書ける
+header = "Authorization"
+value = "Bearer {secret}"        # {secret} の位置に secret が入る
+secret.command = ["op", "read", "op://dev/github/token"]   # secret.file = "/path" でもよい
+```
+
+この宛先への HTTPS は、kuroko が proxy の CA で作った証明書で TLS を終端し、要求ごとにヘッダーを secret 入りの値で上書きしてから、本物の宛先に TLS でつなぎ直して送ります。
+client 側のツールには、トークンとしてダミーの値を入れておけば足ります。何を送っても上書きされます。
+
+- secret は起動時に 1 回読み込みます。読み込めない、`{secret}` がない、ヘッダーに入れられない文字(改行など)を含む、のいずれかなら kuroko は起動しません。
+- Host ヘッダーも宛先の名前で上書きします。1 つの接続先で多数のサイトを扱うサービスで、secret 付きの要求が別のサイトに渡るのを防ぐためです。
+- 本物の宛先の証明書は、proxy のホストが信頼する証明書で検証します。検証できなければつなぎません。
+- 規則に一致する宛先への平文の `http://` も受け付け、本物の宛先には HTTPS で送ります。80 番に来たものは 443 番に、それ以外の番号に来たものは同じ番号の HTTPS に送ります。secret を付けるのは proxy から本物の宛先への HTTPS の区間だけで、平文で流れるのは client が送ったダミーの値です。client と proxy の間は、client のホストの中か、`kuroko-tun` と proxy の間の暗号化された接続です。
+- 扱うのは HTTP/1.1 だけです。HTTP/2 しか話さないもの(gRPC など)は、規則を書いた宛先では失敗します。WebSocket などのプロトコルの切り替えにも対応していません。
+- 規則のない宛先は、今までどおり中身に触れずに中継します。
+
+### client に proxy の CA を信頼させる
+
+proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作られます。`kuroko-tun setup` と `join` は、参加したときに受け取った CA 証明書を、macOS のシステムのキーチェーンに信頼する証明書として登録します。`uninstall` で外します。
+
+- macOS は、この登録のときに画面で承認を求めます。`setup` と `join` は、デスクトップのセッションの端末から実行してください。ssh 越しなど、画面の操作ができない場所からは登録に失敗します(参加そのものは成功し、登録だけやり直しが要ります)。
+- システムのキーチェーンを使わないツールは、proxy の CA を信頼しません。macOS の `curl`、Node.js、Python の `requests` などです。これらは、規則を書いた宛先で証明書の検証に失敗します。ツールの接続先を `http://` にすれば、CA なしで使えます(上の平文の扱い)。ツールごとに CA を指定してもかまいません(`curl --cacert`、`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE` など)。
+
 ## SSH のログインを肩代わりする
 
 ```toml

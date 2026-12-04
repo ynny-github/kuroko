@@ -88,9 +88,16 @@ impl fmt::Display for JoinError {
     }
 }
 
-/// Connects to the proxy whose key has `proxy_id`, and returns the stream and
-/// the client name the proxy knows us by.
-pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> Result<(TlsStream<TcpStream>, String), JoinError> {
+/// What the proxy tells a client it has let in.
+pub struct Joined {
+    /// The client name the proxy knows us by.
+    pub name: String,
+    /// The proxy's CA certificate (PEM), for hosts with `http` rules.
+    pub ca_pem: String,
+}
+
+/// Connects to the proxy whose key has `proxy_id`.
+pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> Result<(TlsStream<TcpStream>, Joined), JoinError> {
     let config = tls::client_config(me, proxy_id).map_err(io::Error::other)?;
     let tcp = TcpStream::connect(address).await?;
     let mut stream = TlsConnector::from(Arc::new(config)).connect(tls::server_name(), tcp).await?;
@@ -101,7 +108,11 @@ pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<
     write_frame(&mut stream, hello.as_bytes()).await?;
     let reply = String::from_utf8_lossy(&read_frame(&mut stream, HELLO_LIMIT).await?).into_owned();
     match reply.split_once(' ') {
-        Some(("ok", name)) => Ok((stream, name.to_string())),
+        Some(("ok", name)) => {
+            let ca_pem = read_frame(&mut stream, 16 * 1024).await?;
+            let ca_pem = String::from_utf8(ca_pem).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CA is not text"))?;
+            Ok((stream, Joined { name: name.to_string(), ca_pem }))
+        }
         Some(("error", reason)) => Err(JoinError::Refused(reason.to_string())),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply from the proxy").into()),
     }

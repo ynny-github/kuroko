@@ -1,5 +1,6 @@
 pub mod dns;
 pub mod fakeip;
+pub mod http;
 pub mod identity;
 pub mod join;
 pub mod policy;

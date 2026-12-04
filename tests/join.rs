@@ -1,7 +1,7 @@
 //! The join exchange end to end, over real TLS on the loopback interface.
 
 use kuroko::identity::Identity;
-use kuroko::join::{Hello, JoinError, connect};
+use kuroko::join::{Hello, JoinError, Joined, connect};
 use kuroko::policy::Config;
 use kuroko::serve::{CHECK_INTERVAL, serve};
 use kuroko::state::{State, unix_now};
@@ -52,14 +52,14 @@ async fn invitation_joins_once_and_the_key_alone_reconnects() {
     let secret = proxy.state.invite("a", unix_now()).unwrap();
     let me = Identity::generate();
 
-    let (_, name) = connect(&proxy.address, &proxy.id, &me, Hello::Join(&secret)).await.unwrap();
+    let (_, Joined { name, .. }) = connect(&proxy.address, &proxy.id, &me, Hello::Join(&secret)).await.unwrap();
     assert_eq!(name, "a");
 
     let thief = Identity::generate();
     refused(connect(&proxy.address, &proxy.id, &thief, Hello::Join(&secret)).await);
     refused(connect(&proxy.address, &proxy.id, &thief, Hello::Resume).await);
 
-    let (_, name) = connect(&proxy.address, &proxy.id, &me, Hello::Resume).await.unwrap();
+    let (_, Joined { name, .. }) = connect(&proxy.address, &proxy.id, &me, Hello::Resume).await.unwrap();
     assert_eq!(name, "a");
 }
 
@@ -82,7 +82,7 @@ async fn a_proxy_with_another_key_is_not_trusted() {
     let result = connect(&proxy.address, &impostor_id, &Identity::generate(), Hello::Join(&secret)).await;
     assert!(matches!(result, Err(JoinError::Io(_))), "the secret must not be sent to an unverified proxy");
     // Not sent, so still unused.
-    let (_, name) = connect(&proxy.address, &proxy.id, &Identity::generate(), Hello::Join(&secret)).await.unwrap();
+    let (_, Joined { name, .. }) = connect(&proxy.address, &proxy.id, &Identity::generate(), Hello::Join(&secret)).await.unwrap();
     assert_eq!(name, "a");
 }
 

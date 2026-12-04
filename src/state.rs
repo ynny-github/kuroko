@@ -47,6 +47,22 @@ impl State {
         }
     }
 
+    /// The CA clients trust for hosts with `http` rules, as (certificate PEM, key PEM).
+    /// Kept across runs: clients trust this exact certificate.
+    pub fn proxy_ca(&self) -> io::Result<(String, String)> {
+        let (cert, key) = (self.dir.join("ca.pem"), self.dir.join("ca.key"));
+        match (fs::read_to_string(&cert), fs::read_to_string(&key)) {
+            (Ok(cert), Ok(key)) => Ok((cert, key)),
+            (Err(e), _) | (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => {
+                let (cert_pem, key_pem) = crate::http::Ca::generate();
+                write_private(&key, &key_pem)?;
+                write_private(&cert, &cert_pem)?;
+                Ok((cert_pem, key_pem))
+            }
+        }
+    }
+
     /// Returns the secret; only its hash is stored.
     pub fn invite(&self, name: &str, now: u64) -> io::Result<String> {
         check_name(name)?;
@@ -234,6 +250,16 @@ pub(crate) mod tests {
         for good in ["agent-mac", "vm_1", "host.local"] {
             assert!(check_name(good).is_ok(), "{good:?}");
         }
+    }
+
+    #[test]
+    fn proxy_ca_is_created_once_then_kept() {
+        let (state, dir) = temp_state();
+        let first = state.proxy_ca().unwrap();
+        assert!(first.0.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(state.proxy_ca().unwrap(), first);
+        crate::http::Ca::new(&first.0, &first.1).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

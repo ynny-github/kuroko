@@ -262,7 +262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy = config.client.remove(&client).ok_or("no such client in the config")?;
 
     let (router_side, client_side) = tokio::io::duplex(1 << 20);
-    tokio::spawn(kuroko::router::run(router_side, client, policy));
+    tokio::spawn(kuroko::router::run(router_side, client, policy, None));
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(drive(client_side, cmd_rx));
 

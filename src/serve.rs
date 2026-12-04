@@ -4,6 +4,7 @@
 use crate::identity::peer_id;
 use crate::join::{HELLO_LIMIT, read_frame, write_frame};
 use crate::policy::Config;
+use crate::http::Ca;
 use crate::router::{Shared, log_line, run_with};
 use crate::state::{State, unix_now};
 use crate::tls;
@@ -24,6 +25,8 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 struct Proxy {
     state: State,
+    /// Sent to each client on joining, for it to trust.
+    ca_pem: String,
     acceptor: TlsAcceptor,
     clients: HashMap<String, Arc<Shared>>,
     /// The one live connection per client name, so a newer one can end it.
@@ -34,12 +37,14 @@ struct Proxy {
 pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::Result<()> {
     let me = state.proxy_identity()?;
     let acceptor = TlsAcceptor::from(Arc::new(tls::server_config(&me).map_err(io::Error::other)?));
+    let (ca_cert, ca_key) = state.proxy_ca()?;
+    let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
     let mut clients = HashMap::new();
     for (name, policy) in config.client {
-        clients.insert(name.clone(), Shared::new(name, policy)?);
+        clients.insert(name.clone(), Shared::new(name, policy, Some(ca.clone()))?);
     }
     eprintln!("kuroko: listening on {}, proxy id {}", listener.local_addr()?, me.id);
-    let proxy = Arc::new(Proxy { state, acceptor, clients, active: Mutex::default(), next: AtomicU64::new(0) });
+    let proxy = Arc::new(Proxy { state, ca_pem: ca_cert, acceptor, clients, active: Mutex::default(), next: AtomicU64::new(0) });
     loop {
         let (tcp, src) = listener.accept().await?;
         // shortcut: no cap on connections still in the handshake (each lasts at most 10s), add one before listening beyond a trusted network
@@ -113,6 +118,7 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
     match decided {
         Ok(name) => {
             write_frame(&mut stream, format!("ok {name}").as_bytes()).await.map_err(|e| e.to_string())?;
+            write_frame(&mut stream, proxy.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
             Ok((stream, name, id))
         }
         Err(reason) => {

@@ -1,5 +1,6 @@
 use crate::dns;
 use crate::fakeip::{self, FakeIpPool};
+use crate::http;
 use crate::policy::{Policy, normalize};
 use crate::sniff::{self, Sniff};
 use crate::ssh;
@@ -123,15 +124,25 @@ pub(crate) struct Shared {
     ssh_host_key: russh::keys::PrivateKey,
     /// Login key per `policy.ssh` rule, loaded once at startup; None means ssh-agent.
     ssh_keys: Vec<Option<Arc<russh::keys::PrivateKey>>>,
+    /// Present when the policy has `http` rules.
+    http: Option<http::Inserter>,
 }
 
 impl Shared {
     /// Loads every key first: one that cannot be read must stop the router from starting.
-    pub(crate) fn new(client: String, policy: Policy) -> io::Result<Arc<Self>> {
+    pub(crate) fn new(client: String, policy: Policy, ca: Option<Arc<http::Ca>>) -> io::Result<Arc<Self>> {
         let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
         let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
         let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
-        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys }))
+        let http = match (policy.http.is_empty(), ca) {
+            (true, _) => None,
+            (false, None) => return Err(io::Error::other("http rules need the proxy's CA")),
+            (false, Some(ca)) => {
+                let upstream = http::upstream_config().map_err(io::Error::other)?;
+                Some(http::Inserter::new(&policy.http, ca, upstream).map_err(io::Error::other)?)
+            }
+        };
+        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys, http }))
     }
 
 
@@ -174,11 +185,12 @@ fn host_of(target: &Target) -> Option<&str> {
 
 /// Routes one client's traffic. `io` carries IP packets, each prefixed with its
 /// length as 4 bytes big-endian. Returns when the client side closes.
-pub async fn run<T>(io: T, client: String, policy: Policy) -> io::Result<()>
+/// `ca` is needed only when the policy has `http` rules.
+pub async fn run<T>(io: T, client: String, policy: Policy, ca: Option<Arc<http::Ca>>) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
-    run_with(io, Shared::new(client, policy)?).await
+    run_with(io, Shared::new(client, policy, ca)?).await
 }
 
 /// `run` for a client whose rules and keys are already loaded.
@@ -297,6 +309,72 @@ where
     }
 }
 
+/// HTTPS to the real host, verified against the proxy host's trust store.
+async fn upstream_tls(
+    shared: &Shared,
+    inserter: &http::Inserter,
+    name: &str,
+    port: u16,
+) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let connect = async {
+        let addrs = resolve(&Target::Host(name.to_string(), port), &shared.policy).await?;
+        let tcp = tokio::net::TcpStream::connect(&addrs[..]).await?;
+        let server = http::server_name(name).map_err(io::Error::other)?;
+        tokio_rustls::TlsConnector::from(inserter.upstream.clone()).connect(server, tcp).await
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(io::Error::other("connect timed out")))
+}
+
+/// The HTTPS port a request goes on to. HTTP's default port means HTTPS's default
+/// port; any other port is taken to serve HTTPS itself.
+fn upstream_port(tls: bool, port: u16) -> u16 {
+    if !tls && port == 80 { 443 } else { port }
+}
+
+/// Relays a host with an `http` rule, setting the rule's header on each request.
+/// HTTPS from the client is opened with a certificate from the proxy's CA; plain
+/// HTTP is taken as is. Either way the request goes on over verified HTTPS, so the
+/// secret only ever travels encrypted.
+async fn intercept<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, name: String, port: u16, rule: usize)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(inserter) = &shared.http else { return };
+    let mut first = [0u8; 1];
+    if !matches!(tokio::time::timeout(CONNECT_TIMEOUT, stream.read_exact(&mut first)).await, Ok(Ok(_))) {
+        return shared.log("http", src, &dst, Some(&name), "deny", "sent nothing");
+    }
+    // Hand the byte read back in front of the rest of the stream.
+    let (rest, write) = tokio::io::split(stream);
+    let stream = tokio::io::join(std::io::Cursor::new(first.to_vec()).chain(rest), write);
+    // A TLS connection opens with a handshake record, type 0x16; HTTP opens with a method name.
+    let tls = first[0] == 0x16;
+    let port = upstream_port(tls, port);
+    let proto = if tls { "https" } else { "http" };
+
+    let header = inserter.headers[rule].clone();
+    let (logger, host, log_dst) = (shared.clone(), name.clone(), dst.clone());
+    let report: http::Report = Box::new(move |action, reason| logger.log(proto, src, &log_dst, Some(&host), action, reason));
+    if !tls {
+        return match upstream_tls(&shared, inserter, &name, port).await {
+            Ok(upstream) => http::relay(stream, upstream, &name, port, header, report).await,
+            Err(e) => shared.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
+        };
+    }
+    let accepted = async {
+        let config = inserter.ca.server_config(&name).map_err(io::Error::other)?;
+        tokio_rustls::TlsAcceptor::from(config).accept(stream).await
+    };
+    let client = match tokio::time::timeout(CONNECT_TIMEOUT, accepted).await {
+        Ok(Ok(client)) => client,
+        _ => return shared.log(proto, src, &dst, Some(&name), "deny", "the client does not trust the proxy's CA"),
+    };
+    match upstream_tls(&shared, inserter, &name, port).await {
+        Ok(upstream) => http::relay(client, upstream, &name, port, header, report).await,
+        Err(e) => shared.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
+    }
+}
+
 /// Carries one allowed TCP connection to its target: through the SSH login for
 /// destinations with an `ssh` rule, untouched otherwise. `dst` is only for the log.
 pub(crate) async fn forward<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, target: Target)
@@ -304,6 +382,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let host = host_of(&target);
+    if let Target::Host(name, port) = &target
+        && let Some(rule) = shared.policy.http_rule(name)
+    {
+        return intercept(shared.clone(), stream, src, dst, name.clone(), *port, rule).await;
+    }
     if let Target::Host(name, port) = &target
         && let Some(rule) = shared.policy.ssh_rule(name, *port)
     {
@@ -566,7 +649,7 @@ mod tests {
     async fn ipv6_tcp_handshake_is_answered() {
         use futures::{SinkExt, StreamExt};
         let (router_side, client_side) = tokio::io::duplex(1 << 16);
-        tokio::spawn(run(router_side, "t".into(), Policy::default()));
+        tokio::spawn(run(router_side, "t".into(), Policy::default(), None));
         let mut wire = Framed::new(client_side, LengthDelimitedCodec::new());
         let (src, dst): (Ipv6Addr, Ipv6Addr) = ("fd00::2".parse().unwrap(), "2001:db8::1".parse().unwrap());
         wire.send(Bytes::from(syn6(src, dst, 40000, 443))).await.unwrap();
@@ -577,6 +660,15 @@ mod tests {
         assert_eq!(&reply[8..24], &dst.octets(), "from the address the client called");
         assert_eq!(&reply[24..40], &src.octets());
         assert_eq!(reply[40 + 13] & 0x12, 0x12, "SYN and ACK set");
+    }
+
+    #[test]
+    fn plain_http_goes_on_to_the_matching_https_port() {
+        assert_eq!(upstream_port(false, 80), 443);
+        assert_eq!(upstream_port(false, 8443), 8443);
+        assert_eq!(upstream_port(false, 8080), 8080);
+        assert_eq!(upstream_port(true, 443), 443);
+        assert_eq!(upstream_port(true, 80), 80, "TLS keeps the port it came to");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use crate::{Steer, carry};
 use futures::StreamExt;
 use kuroko::identity::Identity;
-use kuroko::join::{Hello, Invitation, JoinError, connect};
+use kuroko::join::{Hello, Invitation, JoinError, Joined, connect};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -33,6 +33,9 @@ const ADDRESS6: &str = "fd00:209::1";
 /// Where --all points the host's name resolution: it is routed into the TUN, where the proxy answers.
 const RESOLVER: &str = PEER;
 const SAVED_DNS: &str = "/var/db/kuroko-tun.dns";
+/// The proxy's CA as last trusted, to tell whether it changed and to untrust it later.
+const TRUSTED_CA: &str = "/var/db/kuroko-tun-ca.pem";
+const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// The pf rules for one state of the carrier. Steered traffic is blocked unless
@@ -165,9 +168,10 @@ pub async fn daemon(steer: Steer) -> Result<(), String> {
                             let _ = old.await;
                         }
                         match start(invitation, &steer, pf.clone(), tun.clone(), tun_name.clone()).await {
-                            Ok((handle, client)) => {
+                            Ok((handle, joined)) => {
                                 session = Some(handle);
-                                format!("ok joined as {client}")
+                                // The CA follows on the next lines, for `join` to trust.
+                                format!("ok joined as {}\n{}", joined.name, joined.ca_pem.trim_end())
                             }
                             Err(e) => format!("error {e}"),
                         }
@@ -186,7 +190,7 @@ async fn start(
     pf: Arc<Pf>,
     tun: Arc<tokio::sync::Mutex<TunFramed>>,
     tun_name: String,
-) -> Result<(JoinHandle<()>, String), String> {
+) -> Result<(JoinHandle<()>, Joined), String> {
     let proxy = match steer {
         // shortcut: --all needs the proxy as an IP, since name lookups are blocked until joined; resolve it first if names are wanted
         Steer::All => {
@@ -200,7 +204,7 @@ async fn start(
     };
     pf.set(None, proxy)?;
     let me = Identity::generate();
-    let (stream, client) = match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Join(&invitation.secret)).await {
+    let (stream, joined) = match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Join(&invitation.secret)).await {
         Ok(joined) => joined,
         Err(e) => {
             pf.set(None, None)?;
@@ -235,7 +239,7 @@ async fn start(
             }
         }
     });
-    Ok((handle, client))
+    Ok((handle, joined))
 }
 
 /// Hands an invitation to the running carrier and reports what happened.
@@ -244,14 +248,50 @@ pub async fn join(invitation: Invitation) -> Result<(), String> {
     let (read, mut write) = conn.into_split();
     write.write_all(format!("{invitation}\n").as_bytes()).await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    BufReader::new(read).read_line(&mut reply).await.map_err(|e| e.to_string())?;
-    match reply.trim().split_once(' ') {
+    tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(read), &mut reply).await.map_err(|e| e.to_string())?;
+    let (status, ca_pem) = reply.split_once('\n').unwrap_or((&reply, ""));
+    match status.trim().split_once(' ') {
         Some(("ok", message)) => {
             eprintln!("{message}");
-            Ok(())
+            // Here, not in the daemon: macOS may ask the person at the terminal to approve.
+            trust_ca(ca_pem)
         }
         Some(("error", reason)) => Err(reason.to_string()),
         _ => Err("no answer from kuroko-tun; see /var/log/kuroko-tun.log".into()),
+    }
+}
+
+/// Makes the system trust the proxy's CA, replacing one trusted before.
+fn trust_ca(pem: &str) -> Result<(), String> {
+    let pem = format!("{}\n", pem.trim());
+    if pem.trim().is_empty() || fs::read_to_string(TRUSTED_CA).is_ok_and(|trusted| trusted == pem) {
+        return Ok(());
+    }
+    untrust_ca();
+    // Recorded as trusted only once that has worked, so a failed attempt is retried on the next join.
+    let pending = format!("{TRUSTED_CA}.pending");
+    fs::write(&pending, &pem).map_err(|e| format!("{pending}: {e}"))?;
+    let trusted = run("/usr/bin/security", &["add-trusted-cert", "-d", "-r", "trustRoot", "-k", SYSTEM_KEYCHAIN, &pending]);
+    if let Err(e) = trusted {
+        let _ = fs::remove_file(&pending);
+        return Err(format!(
+            "trusting the proxy's CA failed: {e}\nmacOS asks for approval on screen: run this from a terminal in the desktop session"
+        ));
+    }
+    fs::rename(&pending, TRUSTED_CA).map_err(|e| format!("{TRUSTED_CA}: {e}"))?;
+    eprintln!("trusted the proxy's CA ({})", kuroko::http::CA_NAME);
+    Ok(())
+}
+
+/// Removes every kuroko CA from the system keychain, with its trust setting.
+fn untrust_ca() {
+    if std::path::Path::new(TRUSTED_CA).exists() {
+        let _ = run("/usr/bin/security", &["remove-trusted-cert", "-d", TRUSTED_CA]);
+        let _ = fs::remove_file(TRUSTED_CA);
+    }
+    let listed = run("/usr/bin/security", &["find-certificate", "-a", "-c", kuroko::http::CA_NAME, "-Z", SYSTEM_KEYCHAIN]);
+    for hash in listed.unwrap_or_default().lines().filter_map(|l| l.strip_prefix("SHA-1 hash: ")) {
+        let _ = run("/usr/bin/security", &["delete-certificate", "-Z", hash.trim(), SYSTEM_KEYCHAIN]);
     }
 }
 
@@ -394,6 +434,7 @@ pub fn uninstall() -> Result<(), String> {
     pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
     release_pf();
     restore_dns()?;
+    untrust_ca();
     for path in [PLIST, BIN, SOCKET] {
         let _ = fs::remove_file(path);
     }

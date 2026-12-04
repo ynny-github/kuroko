@@ -20,6 +20,8 @@ pub struct Policy {
     pub allow_ip: Vec<AllowIp>,
     #[serde(default)]
     pub ssh: Vec<Ssh>,
+    #[serde(default)]
+    pub http: Vec<Http>,
     /// For clients whose DNS never reaches the router: take the host name from the
     /// first bytes of a connection (TLS, HTTP) instead of refusing a bare IP.
     #[serde(default)]
@@ -56,6 +58,48 @@ pub enum KeySource {
     Command(Vec<String>),
     /// Read the key from this file once at startup.
     File(std::path::PathBuf),
+}
+
+/// A destination whose HTTPS requests get a header carrying a secret.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Http {
+    pub host: String,
+    pub header: String,
+    /// The header's value, with `{secret}` where the secret goes.
+    pub value: String,
+    pub secret: SecretSource,
+}
+
+/// Where a secret comes from. Read once at startup.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum SecretSource {
+    /// Run this command and use its output.
+    Command(Vec<String>),
+    /// Use this file's contents.
+    File(std::path::PathBuf),
+}
+
+impl SecretSource {
+    /// The secret as text, without the trailing newline a command or file usually has.
+    pub fn read(&self) -> Result<String, String> {
+        let text = match self {
+            SecretSource::File(path) => std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?,
+            SecretSource::Command(argv) => {
+                let (program, args) = argv.split_first().ok_or("secret command is empty")?;
+                let output = std::process::Command::new(program)
+                    .args(args)
+                    .output()
+                    .map_err(|e| format!("{program}: {e}"))?;
+                if !output.status.success() {
+                    return Err(format!("{program}: {}", String::from_utf8_lossy(&output.stderr).trim()));
+                }
+                String::from_utf8(output.stdout).map_err(|_| format!("{program}: output is not text"))?
+            }
+        };
+        Ok(text.trim_end_matches(['\r', '\n']).to_string())
+    }
 }
 
 fn ssh_port() -> u16 {
@@ -130,6 +174,11 @@ fn matches(pattern: &str, name: &str) -> bool {
 impl Policy {
     pub fn host_denied(&self, name: &str) -> bool {
         self.dns.deny.iter().any(|pattern| matches(pattern, name))
+    }
+
+    /// Index into `http` of the first rule covering this host.
+    pub fn http_rule(&self, name: &str) -> Option<usize> {
+        self.http.iter().position(|rule| matches(&rule.host, name))
     }
 
     /// Index into `ssh` of the first rule covering this destination.
@@ -238,6 +287,38 @@ mod tests {
         assert!(p.sniff && p.ssh[0].ip[0].contains(Ipv4Addr::new(140, 82, 121, 4).into()));
         let p = policy("ssh_host_key.file = \"/keys/host\"");
         assert_eq!(p.ssh_host_key, Some(KeySource::File("/keys/host".into())));
+    }
+
+    #[test]
+    fn http_rules_parse_and_match() {
+        let p = policy(
+            r#"
+            [[http]]
+            host = "api.github.com"
+            header = "Authorization"
+            value = "Bearer {secret}"
+            secret.command = ["op", "read", "op://dev/github/token"]
+            [[http]]
+            host = "*.example.com"
+            header = "X-Api-Key"
+            value = "{secret}"
+            secret.file = "/keys/example"
+            "#,
+        );
+        assert_eq!(p.http_rule("API.github.com"), Some(0));
+        assert_eq!(p.http_rule("a.example.com"), Some(1));
+        assert_eq!(p.http_rule("example.com"), None);
+        assert_eq!(p.http[1].secret, SecretSource::File("/keys/example".into()));
+        assert!(toml::from_str::<Policy>("[[http]]\nhost = \"a\"\nheader = \"b\"\nvalue = \"c\"").is_err(), "a secret is required");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_lose_their_trailing_newline() {
+        let source = SecretSource::Command(vec!["printf".into(), "tok\\n".into()]);
+        assert_eq!(source.read().unwrap(), "tok");
+        assert!(SecretSource::Command(vec!["false".into()]).read().is_err());
+        assert!(SecretSource::File("/nonexistent/kuroko".into()).read().is_err());
     }
 
     #[test]
