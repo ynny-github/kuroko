@@ -18,6 +18,10 @@ Claude Code の subscription(`/login` のログイン)は、proxy を動かす�
 
 Claude Code は環境変数で渡されたトークンを、手元で推論だけの権限とみなし、プロフィールや claude.ai のコネクターの要求を送らない。`CLAUDE_CODE_OAUTH_SCOPES` はこの手元の判断だけを変える。実際の権限は、proxy が差し込む本物のトークンでサーバーが決める。Claude Code 2.1.287 で、この変数がないとコネクターの要求が送られず、あると送られて通ることを確かめた。
 
+client に届くのはダミーだけで、更新用トークンと `/login` の本物のアクセストークンは届かない。client の Claude Code はダミーを期限のないトークンとして扱い、自分では更新しない。proxy は上書きのたびに保存先の新しい値を使うので、proxy のユーザーの Claude Code が更新すれば、client はそのまま追従する。
+
+一方、本物のトークンを使ってサーバーに発行してもらう、目的と期限の限られたトークン(組織のメモリ、Claude Design、クラウドセッションなど)は、応答として client に届く。これは受け入れる。client は proxy につながっている間、本物のトークンの権限をもともと使えるので、増えるのは、そのトークンが proxy を通らずに、client を外した後も期限まで使えることだけである。
+
 ## Considered Options
 
 - **任意の環境変数を、名前を決めずに配る**: 手軽だが、ツールごとに何をどう設定すればよいかを利用者が毎回調べることになる。app にまとめれば、宛先、ヘッダー、ダミーの形、CA の読ませ方を一度書けば済む。
@@ -34,4 +38,4 @@ Claude Code は環境変数で渡されたトークンを、手元で推論だ�
 - `kuroko-tun` は `/etc/zshenv` に、client のユーザーの環境変数のファイルを読む行を足し、GUI のアプリには `launchctl setenv` で渡す。zsh 以外のシェルには届かない。`uninstall` でどちらも戻す。
 - CA の変数には、足す型(`NODE_EXTRA_CA_CERTS`)と置き換える型(`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`)がある。置き換える型には、OS の信頼する証明書に proxy の CA を足した束を `kuroko-tun` が作って渡す必要がある。これで ADR 0007 の、システムのキーチェーンを見ないツールが CA を信頼しない問題の一部が、ツールごとの設定なしで解ける。
 - `CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` は Claude Code の文書にない変数であり、Claude Code の更新で使えなくなることがある。`claude-code` の app は、そのときに直す前提で持つ。
-- proxy のユーザーで Claude Code を使わない間は、アクセストークンの期限が切れる。proxy が自分で更新するなら、新しいトークンを同じ保存場所に書き戻して、proxy のユーザーの Claude Code と食い違わないようにする必要がある。どちらにするかは未定である。
+- Claude Code 2.1.287 は、トークンを使う処理の直前に、期限の 5 分前を過ぎていれば更新する。決まった時刻に更新する処理は見当たらない。そのため proxy のユーザーで Claude Code を使わない間は、アクセストークンの期限が切れる。proxy が自分で更新するなら、新しいトークンを同じ保存場所に書き戻して、proxy のユーザーの Claude Code と食い違わないようにする必要がある。どちらにするかは未定である。

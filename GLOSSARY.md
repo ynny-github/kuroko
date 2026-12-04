@@ -13,7 +13,7 @@ _Avoid_: router、broker、gateway
 _Avoid_: エージェント環境、sandbox
 
 **secret**:
-client に置かず、proxy だけが持つ認証情報。SSH の鍵や API のトークンなど。
+client に置かず、proxy だけが持つ認証情報。SSH の鍵や API のトークンなど。secret を使ってサーバーが発行する、目的と期限の限られた認証情報は含まない。
 _Avoid_: credential、資格情報
 
 **挿入**:
