@@ -2,7 +2,7 @@
 
 ツールに secret の代わりのダミーや CA の場所を教える環境変数は、proxy が規則と一緒に app ごとに決め、client が接続するたびに送る。`kuroko-tun` は受け取った一覧で client のユーザーの環境を置き換えるので、proxy の設定を変えて再起動すれば、client は再接続したときに追従する。利用者が client で別の手順を踏むことはない。
 
-app には 2 種類ある。builtin の app は kuroko のコードで書き、app ごとに専用の設定を持つ(最初は `claude-code` だけ)。利用者が足す app は、ヘッダーの上書き、環境変数、CA の読ませ方を汎用の形で書く。どちらも proxy の中で展開し、client に送るのは環境変数の一覧と CA の読ませ方だけなので、client は app を知らない。
+app は kuroko のコードで書き、app ごとに専用の設定を持つ(最初は `claude-code` だけ)。proxy の中で展開し、client に送るのは環境変数の一覧と CA の読ませ方だけなので、client は app を知らない。利用者が app を足す仕組みは、まだ作らない。
 
 ## 守りの境界
 
@@ -33,5 +33,5 @@ Claude Code は環境変数で渡されたトークンを、手元で推論だ�
 - 環境変数は、変更の後に起動したプロセスにしか届かない。動いているエージェントは起動し直す必要がある。
 - `kuroko-tun` は `/etc/zshenv` に、client のユーザーの環境変数のファイルを読む行を足し、GUI のアプリには `launchctl setenv` で渡す。zsh 以外のシェルには届かない。`uninstall` でどちらも戻す。
 - CA の変数には、足す型(`NODE_EXTRA_CA_CERTS`)と置き換える型(`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`)がある。置き換える型には、OS の信頼する証明書に proxy の CA を足した束を `kuroko-tun` が作って渡す必要がある。これで ADR 0007 の、システムのキーチェーンを見ないツールが CA を信頼しない問題の一部が、ツールごとの設定なしで解ける。
-- `CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` は Claude Code の文書にない変数であり、Claude Code の更新で使えなくなることがある。builtin の `claude-code` は、そのときに直す前提で持つ。
+- `CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` は Claude Code の文書にない変数であり、Claude Code の更新で使えなくなることがある。`claude-code` の app は、そのときに直す前提で持つ。
 - proxy のユーザーで Claude Code を使わない間は、アクセストークンの期限が切れる。proxy が自分で更新するなら、新しいトークンを同じ保存場所に書き戻して、proxy のユーザーの Claude Code と食い違わないようにする必要がある。どちらにするかは未定である。
