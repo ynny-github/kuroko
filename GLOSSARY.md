@@ -39,3 +39,11 @@ _Avoid_: フィルター、横取りの条件
 **規則**:
 ある client について、宛先ごとの扱いと、使う secret を決める設定。
 _Avoid_: policy、ルール
+
+**app**:
+ある道具に secret を挿入するために要るもの(宛先、上書きするヘッダー、client の環境変数、CA の読ませ方)をまとめた単位。kuroko に組み込まれた builtin のものと、利用者が足すものがある。
+_Avoid_: profile、プロファイル、プラグイン
+
+**ダミー**:
+client に secret の代わりに置く値。proxy が本物で上書きするので、値そのものは使われない。
+_Avoid_: placeholder、偽の secret

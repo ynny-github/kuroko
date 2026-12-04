@@ -1,0 +1,37 @@
+# client の環境変数は、proxy が app ごとに決めて配る
+
+ツールに secret の代わりのダミーや CA の場所を教える環境変数は、proxy が規則と一緒に app ごとに決め、client が接続するたびに送る。`kuroko-tun` は受け取った一覧で client のユーザーの環境を置き換えるので、proxy の設定を変えて再起動すれば、client は再接続したときに追従する。利用者が client で別の手順を踏むことはない。
+
+app には 2 種類ある。builtin の app は kuroko のコードで書き、app ごとに専用の設定を持つ(最初は `claude-code` だけ)。利用者が足す app は、ヘッダーの上書き、環境変数、CA の読ませ方を汎用の形で書く。どちらも proxy の中で展開し、client に送るのは環境変数の一覧と CA の読ませ方だけなので、client は app を知らない。
+
+## 守りの境界
+
+client は、乗っ取られた proxy からは守らない。client は proxy の CA を信頼しているので、乗っ取られた proxy は環境変数を使わなくても HTTPS の中身を書き換えられる。client が確かめるのは、受け取った一覧で client が壊れないことだけである。
+
+- 名前は `[A-Za-z_][A-Za-z0-9_]*`、値は改行と NUL を含まないこと。値は引用してから書き出し、シェルの文として解釈されないようにする。
+- `PATH`、`HOME`、`DYLD_*`、`NODE_OPTIONS` など、一般的で増えない名前と、`kuroko-tun` 自身が設定する CA の変数は受け付けない。これは設定の書き間違いで client を壊さないための一覧であり、守りの境界ではない。proxy も起動時に同じ確認をして、書き間違いを早く知らせる。
+- 環境変数の値に `{secret}` は書けない。secret が client に渡る道は作らない。
+
+## claude-code の subscription
+
+Claude Code の subscription(`/login` のログイン)は、proxy を動かすユーザーでログインしておく前提にする。proxy はそのログインの認証情報を読み、`api.anthropic.com` と `mcp-proxy.anthropic.com` への要求の `Authorization` を本物のアクセストークンで上書きする。client には `CLAUDE_CODE_OAUTH_TOKEN` にダミーを、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` に proxy のログインの値を配る。
+
+Claude Code は環境変数で渡されたトークンを、手元で推論だけの権限とみなし、プロフィールや claude.ai のコネクターの要求を送らない。`CLAUDE_CODE_OAUTH_SCOPES` はこの手元の判断だけを変える。実際の権限は、proxy が差し込む本物のトークンでサーバーが決める。Claude Code 2.1.287 で、この変数がないとコネクターの要求が送られず、あると送られて通ることを確かめた。
+
+## Considered Options
+
+- **任意の環境変数を、名前を決めずに配る**: 手軽だが、ツールごとに何をどう設定すればよいかを利用者が毎回調べることになる。app にまとめれば、宛先、ヘッダー、ダミーの形、CA の読ませ方を一度書けば済む。
+- **client に許可する名前の一覧を持たせる**: 新しいツールに対応するたびに client を更新することになり、proxy への追従と合わない。
+- **名前や値の形(`*_API_KEY` など)で絞る**: `AWS_REGION` のようにキーと一緒に変えたい名前や、URL の値を弾いてしまう。乗っ取られた proxy への守りにもならない。
+- **`claude setup-token` のトークンだけを使う**: client が推論だけの権限とみなすので、コネクターなどが使えない。
+- **`/login` が作る認証情報のファイルを、ダミーで client に作る**: client が Claude Code の保存場所と形式を知る必要がある。macOS ではユーザーのログインキーチェーンに書くことになり、root の常駐側からは書きにくい。ダミーの更新用トークンを使った更新を、proxy が横取りして答える必要もある。
+- **client の `/login` を proxy が横取りして、本物のトークンを抜き取る**: 応答の書き換えが要り、proxy の仕事が増える。proxy のユーザーでログインしておけば要らない。
+- **設定を起動中に読み直して、つながっている client に送る**: proxy と client の間の接続に、パケット以外の知らせを流す仕組みが要る。再起動で足りるうちは作らない。
+
+## Consequences
+
+- 環境変数は、変更の後に起動したプロセスにしか届かない。動いているエージェントは起動し直す必要がある。
+- `kuroko-tun` は `/etc/zshenv` に、client のユーザーの環境変数のファイルを読む行を足し、GUI のアプリには `launchctl setenv` で渡す。zsh 以外のシェルには届かない。`uninstall` でどちらも戻す。
+- CA の変数には、足す型(`NODE_EXTRA_CA_CERTS`)と置き換える型(`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`)がある。置き換える型には、OS の信頼する証明書に proxy の CA を足した束を `kuroko-tun` が作って渡す必要がある。これで ADR 0007 の、システムのキーチェーンを見ないツールが CA を信頼しない問題の一部が、ツールごとの設定なしで解ける。
+- `CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` は Claude Code の文書にない変数であり、Claude Code の更新で使えなくなることがある。builtin の `claude-code` は、そのときに直す前提で持つ。
+- proxy のユーザーで Claude Code を使わない間は、アクセストークンの期限が切れる。proxy が自分で更新するなら、新しいトークンを同じ保存場所に書き戻して、proxy のユーザーの Claude Code と食い違わないようにする必要がある。どちらにするかは未定である。
