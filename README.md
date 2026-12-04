@@ -148,6 +148,20 @@ proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作�
 - macOS は、この登録のときに画面で承認を求めます。`setup` と `join` は、デスクトップのセッションの端末から実行してください。ssh 越しなど、画面の操作ができない場所からは登録に失敗します(参加そのものは成功し、登録だけやり直しが要ります)。
 - システムのキーチェーンを使わないツールは、proxy の CA を信頼しません。macOS の `curl`、Node.js、Python の `requests` などです。これらは、規則を書いた宛先で証明書の検証に失敗します。ツールの接続先を `http://` にすれば、CA なしで使えます(上の平文の扱い)。ツールごとに CA を指定してもかまいません(`curl --cacert`、`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE` など)。
 
+## Claude Code に proxy のユーザーのログインを使わせる
+
+```toml
+[client.default.claude-code]
+```
+
+client の Claude Code は、proxy を動かしているユーザーの Claude Code のサブスクリプションのログインで動きます。client にはダミーのトークンしか置かれません(ADR 0008)。
+
+- proxy を動かすユーザーで、先に `claude` を起動して `/login` を済ませておきます。proxy はそのログインを macOS ではキーチェーンから、ほかの OS では `~/.claude/.credentials.json` から読みます。ログインがなければ proxy は起動しません。
+- proxy は `api.anthropic.com` と `mcp-proxy.anthropic.com` への要求の `Authorization` を、そのログインのトークンで上書きします。
+- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-tun` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env` に書き、`/etc/zshenv` から流し分けたユーザーの zsh に読ませます。デスクトップのアプリには `launchctl setenv` で渡します。どれも、すでに動いているプロセスには届きません。
+- トークンの期限が 5 分を切ると、proxy は proxy のユーザーで `claude mcp list` を実行し、Claude Code にトークンを更新させます。`claude` に `PATH` が通っている必要があります。
+- 設定を変えたら proxy を再起動します。client は再接続したときに新しい環境変数を受け取ります。
+
 ## SSH のログインを肩代わりする
 
 ```toml

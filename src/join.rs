@@ -94,6 +94,10 @@ pub struct Joined {
     pub name: String,
     /// The proxy's CA certificate (PEM), for hosts with `http` rules.
     pub ca_pem: String,
+    /// Environment variables for the client's tools, already checked.
+    pub env: Vec<(String, String)>,
+    /// Why any others were dropped.
+    pub rejected_env: Vec<String>,
 }
 
 /// Connects to the proxy whose key has `proxy_id`.
@@ -111,7 +115,9 @@ pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<
         Some(("ok", name)) => {
             let ca_pem = read_frame(&mut stream, 16 * 1024).await?;
             let ca_pem = String::from_utf8(ca_pem).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CA is not text"))?;
-            Ok((stream, Joined { name: name.to_string(), ca_pem }))
+            let env = read_frame(&mut stream, 16 * 1024).await?;
+            let (env, rejected_env) = crate::env::decode(&String::from_utf8_lossy(&env));
+            Ok((stream, Joined { name: name.to_string(), ca_pem, env, rejected_env }))
         }
         Some(("error", reason)) => Err(JoinError::Refused(reason.to_string())),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply from the proxy").into()),

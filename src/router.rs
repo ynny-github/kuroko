@@ -1,7 +1,9 @@
+use crate::claude;
 use crate::dns;
+use crate::env;
 use crate::fakeip::{self, FakeIpPool};
 use crate::http;
-use crate::policy::{Policy, normalize};
+use crate::policy::{Http, Policy, SecretSource, normalize};
 use crate::sniff::{self, Sniff};
 use crate::ssh;
 use futures::{SinkExt, StreamExt};
@@ -126,11 +128,27 @@ pub(crate) struct Shared {
     ssh_keys: Vec<Option<Arc<russh::keys::PrivateKey>>>,
     /// Present when the policy has `http` rules.
     http: Option<http::Inserter>,
+    /// Environment variables for the client's tools, sent when it connects.
+    pub(crate) env: Vec<(String, String)>,
 }
 
 impl Shared {
     /// Loads every key first: one that cannot be read must stop the router from starting.
-    pub(crate) fn new(client: String, policy: Policy, ca: Option<Arc<http::Ca>>) -> io::Result<Arc<Self>> {
+    pub(crate) fn new(client: String, mut policy: Policy, ca: Option<Arc<http::Ca>>) -> io::Result<Arc<Self>> {
+        let mut env = Vec::new();
+        if policy.claude_code.is_some() {
+            let login = claude::login().map_err(io::Error::other)?;
+            env.extend(login.env());
+            policy.http.extend(claude::HOSTS.map(|host| Http {
+                host: host.to_string(),
+                header: "Authorization".to_string(),
+                value: "Bearer {secret}".to_string(),
+                secret: SecretSource::ClaudeCodeLogin,
+            }));
+        }
+        for (name, value) in &env {
+            env::check(name, value).map_err(io::Error::other)?;
+        }
         let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
         let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
         let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
@@ -142,7 +160,7 @@ impl Shared {
                 Some(http::Inserter::new(&policy.http, ca, upstream).map_err(io::Error::other)?)
             }
         };
-        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys, http }))
+        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys, http, env }))
     }
 
 

@@ -29,7 +29,15 @@ pub struct Policy {
     /// The key shown to clients on SSH connections the router terminates.
     /// Unset means a fresh one per run.
     pub ssh_host_key: Option<KeySource>,
+    /// Claude Code uses the subscription login of the user running the proxy (ADR 0008).
+    #[serde(rename = "claude-code")]
+    pub claude_code: Option<ClaudeCode>,
 }
+
+/// The `claude-code` app. It has no settings yet: the login is the proxy user's.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeCode {}
 
 /// A destination whose SSH logins the router performs itself with its ssh-agent.
 #[derive(Deserialize, Clone, Debug)]
@@ -79,6 +87,9 @@ pub enum SecretSource {
     Command(Vec<String>),
     /// Use this file's contents.
     File(std::path::PathBuf),
+    /// The proxy user's Claude Code login, read when each request is sent; set by the `claude-code` app.
+    #[serde(skip)]
+    ClaudeCodeLogin,
 }
 
 impl SecretSource {
@@ -97,6 +108,7 @@ impl SecretSource {
                 }
                 String::from_utf8(output.stdout).map_err(|_| format!("{program}: output is not text"))?
             }
+            SecretSource::ClaudeCodeLogin => return Err("the Claude Code login is read per request".into()),
         };
         Ok(text.trim_end_matches(['\r', '\n']).to_string())
     }
@@ -334,6 +346,14 @@ mod tests {
         assert!(Cidr::try_from("::/0".to_string()).unwrap().contains("2001::1".parse().unwrap()));
         assert!(Cidr::try_from("::1/129".to_string()).is_err());
         assert!(Cidr::try_from("nope".to_string()).is_err());
+    }
+
+    #[test]
+    fn claude_code_app_is_a_table_without_settings() {
+        assert_eq!(policy("[claude-code]").claude_code, Some(ClaudeCode {}));
+        assert_eq!(Policy::default().claude_code, None);
+        assert!(toml::from_str::<Policy>("[claude-code]\nauth = \"x\"").is_err());
+        assert!(toml::from_str::<Policy>("[[http]]\nhost = \"a\"\nheader = \"b\"\nvalue = \"c\"\nsecret = \"claudecodelogin\"").is_err(), "not settable by hand");
     }
 
     #[test]

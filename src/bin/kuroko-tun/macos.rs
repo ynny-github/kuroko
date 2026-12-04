@@ -36,6 +36,13 @@ const SAVED_DNS: &str = "/var/db/kuroko-tun.dns";
 /// The proxy's CA as last trusted, to tell whether it changed and to untrust it later.
 const TRUSTED_CA: &str = "/var/db/kuroko-tun-ca.pem";
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
+/// The steered user's environment from the proxy (ADR 0008), read by zsh through a hook.
+const ENV_FILE: &str = "/etc/kuroko/env";
+/// The proxy's CA for tools told by a variable, so they need no keychain approval.
+const CA_FILE: &str = "/etc/kuroko/ca.pem";
+const ZSHENV: &str = "/etc/zshenv";
+const HOOK_BEGIN: &str = "# kuroko-tun: begin";
+const HOOK_END: &str = "# kuroko-tun: end";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 /// The pf rules for one state of the carrier. Steered traffic is blocked unless
@@ -212,6 +219,8 @@ async fn start(
         }
     };
     pf.set(Some(&tun_name), proxy)?;
+    apply_env(steer, &joined);
+    let steer = steer.clone();
     let handle = tokio::spawn(async move {
         let mut guard = tun.lock().await;
         let (mut to_tun, mut from_tun) = (&mut *guard).split();
@@ -226,8 +235,9 @@ async fn start(
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RETRY_MAX);
             match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Resume).await {
-                Ok((live, _)) => {
+                Ok((live, joined)) => {
                     eprintln!("kuroko-tun: reconnected");
+                    apply_env(&steer, &joined);
                     stream = Some(live);
                 }
                 Err(JoinError::Refused(reason)) => {
@@ -293,6 +303,110 @@ fn untrust_ca() {
     for hash in listed.unwrap_or_default().lines().filter_map(|l| l.strip_prefix("SHA-1 hash: ")) {
         let _ = run("/usr/bin/security", &["delete-certificate", "-Z", hash.trim(), SYSTEM_KEYCHAIN]);
     }
+}
+
+/// Replaces the steered user's environment with the proxy's list, for shells
+/// (through the zshenv hook) and for apps the user starts (through launchd).
+fn apply_env(steer: &Steer, joined: &Joined) {
+    for reason in &joined.rejected_env {
+        eprintln!("kuroko-tun: ignored an environment variable from the proxy: {reason}");
+    }
+    let mut vars = joined.env.clone();
+    vars.push(("NODE_EXTRA_CA_CERTS".to_string(), CA_FILE.to_string()));
+    let uid = gui_uid(steer);
+    let (old_uid, old_names) = read_env_file();
+    let text = env_file(uid.as_deref(), &vars);
+    let written = fs::create_dir_all("/etc/kuroko")
+        .and_then(|_| fs::write(CA_FILE, &joined.ca_pem))
+        .and_then(|_| fs::write(format!("{ENV_FILE}.new"), &text))
+        .and_then(|_| fs::rename(format!("{ENV_FILE}.new"), ENV_FILE));
+    if let Err(e) = written {
+        return eprintln!("kuroko-tun: {ENV_FILE}: {e}");
+    }
+    let zshenv = fs::read_to_string(ZSHENV).unwrap_or_default();
+    let hooked = format!("{}{}", without_hook(&zshenv), hook(steer));
+    if hooked != zshenv
+        && let Err(e) = fs::write(ZSHENV, hooked)
+    {
+        eprintln!("kuroko-tun: {ZSHENV}: {e}");
+    }
+    if let Some(old_uid) = &old_uid {
+        let kept = |name: &&String| uid.as_ref() == Some(old_uid) && vars.iter().any(|(n, _)| n == *name);
+        unset_gui_env(old_uid, old_names.iter().filter(|name| !kept(name)));
+    }
+    // Only apps started after this see them, as with any launchd variable.
+    if let Some(uid) = &uid {
+        for (name, value) in &vars {
+            let _ = launchctl(&["asuser", uid, "/bin/launchctl", "setenv", name, value]);
+        }
+    }
+}
+
+/// Removes what `apply_env` added.
+fn remove_env() {
+    let (uid, names) = read_env_file();
+    if let Some(uid) = uid {
+        unset_gui_env(&uid, names.iter());
+    }
+    let zshenv = fs::read_to_string(ZSHENV).unwrap_or_default();
+    let rest = without_hook(&zshenv);
+    if rest != zshenv {
+        let _ = if rest.trim().is_empty() { fs::remove_file(ZSHENV) } else { fs::write(ZSHENV, rest) };
+    }
+    let _ = fs::remove_dir_all("/etc/kuroko");
+}
+
+fn unset_gui_env<'a>(uid: &str, names: impl Iterator<Item = &'a String>) {
+    for name in names {
+        let _ = launchctl(&["asuser", uid, "/bin/launchctl", "unsetenv", name]);
+    }
+}
+
+/// The user whose apps get the variables: the steered one, or with --all whoever is at the screen.
+fn gui_uid(steer: &Steer) -> Option<String> {
+    let uid = match steer {
+        Steer::User(name) => run("/usr/bin/id", &["-u", name]),
+        Steer::All => run("/usr/bin/stat", &["-f", "%u", "/dev/console"]),
+    };
+    uid.ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
+}
+
+/// The file the hook sources. Its first line records whose launchd got the variables.
+fn env_file(uid: Option<&str>, vars: &[(String, String)]) -> String {
+    format!("# kuroko-tun launchd uid {}\n{}", uid.unwrap_or("-"), kuroko::env::shell(vars))
+}
+
+/// The launchd uid and the variable names in the current file.
+fn read_env_file() -> (Option<String>, Vec<String>) {
+    parse_env_file(&fs::read_to_string(ENV_FILE).unwrap_or_default())
+}
+
+fn parse_env_file(text: &str) -> (Option<String>, Vec<String>) {
+    let uid = text.lines().next().and_then(|l| l.strip_prefix("# kuroko-tun launchd uid ")).filter(|uid| *uid != "-");
+    let names = text.lines().filter_map(|l| l.strip_prefix("export ")?.split_once('=').map(|(name, _)| name.to_string()));
+    (uid.map(str::to_string), names.collect())
+}
+
+fn hook(steer: &Steer) -> String {
+    let only = match steer {
+        Steer::User(name) => format!("[ \"$(/usr/bin/id -un)\" = {name} ] && "),
+        Steer::All => String::new(),
+    };
+    format!("{HOOK_BEGIN}\nif {only}[ -r {ENV_FILE} ]; then . {ENV_FILE}; fi\n{HOOK_END}\n")
+}
+
+fn without_hook(text: &str) -> String {
+    let mut inside = false;
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        match line.trim_end() {
+            HOOK_BEGIN => inside = true,
+            HOOK_END => inside = false,
+            _ if !inside => kept.push_str(line),
+            _ => {}
+        }
+    }
+    kept
 }
 
 fn is_root() -> bool {
@@ -434,6 +548,7 @@ pub fn uninstall() -> Result<(), String> {
     pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
     release_pf();
     restore_dns()?;
+    remove_env();
     untrust_ca();
     for path in [PLIST, BIN, SOCKET] {
         let _ = fs::remove_file(path);
@@ -485,6 +600,24 @@ mod tests {
         assert!(r.contains("224.0.0.0/4"), "multicast must not be steered");
         assert!(r.find("port 67").unwrap() < r.find("route-to").unwrap());
         assert!(!r.contains(" user "));
+    }
+
+    #[test]
+    fn the_zshenv_hook_is_added_once_and_removed_cleanly() {
+        let mine = "export EDITOR=vi\n";
+        let hooked = format!("{mine}{}", hook(&Steer::User("agent".into())));
+        assert!(hooked.contains(r#"if [ "$(/usr/bin/id -un)" = agent ] && [ -r /etc/kuroko/env ]; then . /etc/kuroko/env; fi"#));
+        assert_eq!(without_hook(&hooked), mine);
+        assert_eq!(format!("{}{}", without_hook(&hooked), hook(&Steer::User("agent".into()))), hooked, "applying again changes nothing");
+        assert!(hook(&Steer::All).contains("if [ -r /etc/kuroko/env ]"));
+    }
+
+    #[test]
+    fn the_env_file_remembers_its_launchd_user_and_names() {
+        let vars = vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "dummy".to_string()), ("A".to_string(), "x=y".to_string())];
+        assert_eq!(parse_env_file(&env_file(Some("501"), &vars)), (Some("501".into()), vec!["CLAUDE_CODE_OAUTH_TOKEN".into(), "A".into()]));
+        assert_eq!(parse_env_file(&env_file(None, &[])), (None, vec![]));
+        assert_eq!(parse_env_file(""), (None, vec![]));
     }
 
     #[test]

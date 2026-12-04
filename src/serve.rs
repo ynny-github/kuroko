@@ -119,6 +119,8 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
         Ok(name) => {
             write_frame(&mut stream, format!("ok {name}").as_bytes()).await.map_err(|e| e.to_string())?;
             write_frame(&mut stream, proxy.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
+            let env = crate::env::encode(&proxy.clients[&name].env);
+            write_frame(&mut stream, env.as_bytes()).await.map_err(|e| e.to_string())?;
             Ok((stream, name, id))
         }
         Err(reason) => {

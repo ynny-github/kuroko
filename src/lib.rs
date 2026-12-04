@@ -1,4 +1,6 @@
+pub mod claude;
 pub mod dns;
+pub mod env;
 pub mod fakeip;
 pub mod http;
 pub mod identity;

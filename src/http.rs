@@ -2,7 +2,7 @@
 //! secret) on each request, and re-sends the request to the real host over TLS
 //! that is verified against the proxy host's own trust store.
 
-use crate::policy::Http;
+use crate::policy::{Http, SecretSource};
 use hyper::body::Incoming;
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::service::service_fn;
@@ -104,12 +104,28 @@ pub fn upstream_config_with(roots: RootCertStore) -> Result<Arc<ClientConfig>, S
     Ok(Arc::new(config))
 }
 
+/// A header's value: fixed at startup, or looked up for each request.
+#[derive(Clone)]
+pub enum Value {
+    Fixed(HeaderValue),
+    ClaudeCode(Arc<crate::claude::Login>),
+}
+
+impl Value {
+    pub fn get(&self) -> Option<HeaderValue> {
+        match self {
+            Value::Fixed(value) => Some(value.clone()),
+            Value::ClaudeCode(login) => login.header(),
+        }
+    }
+}
+
 /// Everything one client needs to insert secrets: loaded once at startup.
 pub struct Inserter {
     pub ca: Arc<Ca>,
     pub upstream: Arc<ClientConfig>,
     /// The header to set, per `http` rule.
-    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub headers: Vec<(HeaderName, Value)>,
 }
 
 impl Inserter {
@@ -121,13 +137,17 @@ impl Inserter {
             if !rule.value.contains("{secret}") {
                 return Err(fail("value must contain {secret}"));
             }
+            if rule.secret == SecretSource::ClaudeCodeLogin {
+                headers.push((name, Value::ClaudeCode(crate::claude::login().map_err(|e| fail(&e))?)));
+                continue;
+            }
             let secret = rule.secret.read().map_err(|e| fail(&e))?;
             // Line breaks in a secret would otherwise start a new header: refuse rather than send.
             let value = HeaderValue::from_str(&rule.value.replace("{secret}", &secret))
                 .map_err(|_| fail("the secret has characters a header cannot carry"))?;
             let mut value = value;
             value.set_sensitive(true);
-            headers.push((name, value));
+            headers.push((name, Value::Fixed(value)));
         }
         Ok(Inserter { ca, upstream, headers })
     }
@@ -138,7 +158,7 @@ pub type Report = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Serves the client's HTTPS connection to `host`, relaying each request to the
 /// upstream connection with `header` set. `upstream` is already TLS to the real host.
-pub async fn relay<C, U>(client: C, upstream: U, host: &str, port: u16, header: (HeaderName, HeaderValue), report: Report)
+pub async fn relay<C, U>(client: C, upstream: U, host: &str, port: u16, header: (HeaderName, Value), report: Report)
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -156,9 +176,16 @@ where
     let service = service_fn(move |mut request: Request<Incoming>| {
         let (sender, header, host, report) = (sender.clone(), header.clone(), host.clone(), report.clone());
         async move {
-            request.headers_mut().insert(header.0, header.1);
+            let what = format!("{} {}", request.method(), request.uri().path());
+            match header.1.get() {
+                Some(value) => {
+                    request.headers_mut().insert(header.0, value);
+                    report("insert", &what);
+                }
+                // The client's own value goes on; it holds only a dummy, so the request just fails.
+                None => report("error", &format!("{what}: no current secret to insert")),
+            }
             request.headers_mut().insert(HOST, host);
-            report("insert", &format!("{} {}", request.method(), request.uri().path()));
             let mut sender = sender.lock().await;
             sender.ready().await?;
             sender.send_request(request).await.map(|response: Response<Incoming>| response)
@@ -203,7 +230,7 @@ mod tests {
         let front = ca.server_config("api.example.com").unwrap();
         tokio::spawn(async move {
             let tls = tokio_rustls::TlsAcceptor::from(front).accept(proxy_front).await.unwrap();
-            let header = (HeaderName::from_static("authorization"), HeaderValue::from_static("Bearer real"));
+            let header = (HeaderName::from_static("authorization"), Value::Fixed(HeaderValue::from_static("Bearer real")));
             relay(tls, proxy_back, "api.example.com", 443, header, Box::new(|_, _| {})).await;
         });
 
@@ -246,8 +273,9 @@ mod tests {
         let ca = Arc::new(Ca::new(&cert, &key).unwrap());
         let up = || upstream_config_with(RootCertStore::empty()).unwrap();
         let ok = Inserter::new(&[rule("Bearer {secret}", "tok\\n")], ca.clone(), up()).unwrap();
-        assert_eq!(ok.headers[0].1, "Bearer tok");
-        assert!(ok.headers[0].1.is_sensitive());
+        let value = ok.headers[0].1.get().unwrap();
+        assert_eq!(value, "Bearer tok");
+        assert!(value.is_sensitive());
         assert!(Inserter::new(&[rule("Bearer tok", "x")], ca.clone(), up()).is_err(), "value without {{secret}}");
         assert!(Inserter::new(&[rule("{secret}", "a\\nX-Evil: 1")], ca.clone(), up()).is_err(), "a line break would start a header");
         let mut bad = rule("{secret}", "x");
