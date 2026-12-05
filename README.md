@@ -179,6 +179,18 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 - トークンの期限が 5 分を切ると、proxy は proxy のユーザーで `claude mcp list` を実行し、Claude Code にトークンを更新させます。`claude` に `PATH` が通っている必要があります。
 - 設定を変えたら proxy を再起動します。client は再接続したときに新しい環境変数を受け取ります。
 
+## gh と git に proxy のユーザーの GitHub のログインを使わせる
+
+```toml
+[client.default.github]
+# token.command = ["gh", "auth", "token"]   # 省略時。token.file = "..." も書ける
+```
+
+- トークンは、proxy の起動時に `gh auth token`(proxy を動かすユーザーの gh のログイン)から 1 回だけ読みます。トークンを変えたら proxy を再起動します。
+- proxy は `api.github.com`、`uploads.github.com`、`raw.githubusercontent.com` への要求の `Authorization` を `Bearer <トークン>` に、`github.com`(git over HTTPS)への要求を `Basic`(ユーザー名 `x-access-token`)に上書きします。
+- client には `GH_TOKEN`(ダミー)が届きます。gh はこれでログイン済みとして動きます。git には何も要りません。
+- git over SSH は扱いません。
+
 ## SSH のログインを肩代わりする
 
 ```toml

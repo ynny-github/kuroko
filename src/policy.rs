@@ -60,6 +60,21 @@ pub struct Policy {
     /// Claude Code uses the subscription login of the user running the proxy (ADR 0008).
     #[serde(rename = "claude-code")]
     pub claude_code: Option<ClaudeCode>,
+    /// gh and git use the proxy user's GitHub login.
+    pub github: Option<GitHub>,
+}
+
+/// The `github` app.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GitHub {
+    /// Where the token comes from; by default the proxy user's `gh` login.
+    #[serde(default = "gh_token")]
+    pub token: SecretSource,
+}
+
+fn gh_token() -> SecretSource {
+    SecretSource::Command(vec!["gh".into(), "auth".into(), "token".into()])
 }
 
 /// The `claude-code` app. It has no settings yet: the login is the proxy user's.
@@ -118,6 +133,19 @@ pub enum SecretSource {
     /// The proxy user's Claude Code login, read when each request is sent; set by the `claude-code` app.
     #[serde(skip)]
     ClaudeCodeLogin,
+    /// A value already read, set by an app that derives it from its own secret.
+    #[serde(skip)]
+    Value(Hidden),
+}
+
+/// A secret that `{:?}` does not show.
+#[derive(Clone, PartialEq)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
 }
 
 impl SecretSource {
@@ -137,6 +165,7 @@ impl SecretSource {
                 String::from_utf8(output.stdout).map_err(|_| format!("{program}: output is not text"))?
             }
             SecretSource::ClaudeCodeLogin => return Err("the Claude Code login is read per request".into()),
+            SecretSource::Value(Hidden(value)) => value.clone(),
         };
         Ok(text.trim_end_matches(['\r', '\n']).to_string())
     }
@@ -382,6 +411,15 @@ mod tests {
         assert_eq!(Policy::default().claude_code, None);
         assert!(toml::from_str::<Policy>("[claude-code]\nauth = \"x\"").is_err());
         assert!(toml::from_str::<Policy>("[[http]]\nhost = \"a\"\nheader = \"b\"\nvalue = \"c\"\nsecret = \"claudecodelogin\"").is_err(), "not settable by hand");
+    }
+
+    #[test]
+    fn github_app_defaults_to_the_gh_login() {
+        assert_eq!(policy("[github]").github, Some(GitHub { token: gh_token() }));
+        let p = policy("[github]\ntoken.file = \"/keys/gh\"");
+        assert_eq!(p.github.unwrap().token, SecretSource::File("/keys/gh".into()));
+        assert!(toml::from_str::<Policy>("[github]\nhost = \"x\"").is_err());
+        assert_eq!(format!("{:?}", SecretSource::Value(Hidden("tok".into()))), "Value(<hidden>)");
     }
 
     #[test]

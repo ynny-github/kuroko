@@ -3,7 +3,7 @@ use crate::dns;
 use crate::env;
 use crate::fakeip::{self, FakeIpPool};
 use crate::http;
-use crate::policy::{Http, Policy, SecretSource, normalize};
+use crate::policy::{Hidden, Http, Policy, SecretSource, normalize};
 use crate::sniff::{self, Sniff};
 use crate::ssh;
 use futures::{SinkExt, StreamExt};
@@ -119,6 +119,27 @@ async fn resolve(target: &Target, policy: &Policy) -> io::Result<Vec<SocketAddr>
     }
 }
 
+/// What clients hold as GH_TOKEN, so gh acts as logged in and sends it for the proxy to replace.
+const GITHUB_DUMMY: &str = "kuroko-dummy";
+
+/// The `github` app's rules: the API and its upload and raw-file hosts take the
+/// token as a bearer, git over HTTPS on github.com as Basic with GitHub's fixed user name.
+fn github_rules(token: &str) -> Vec<Http> {
+    let rule = |host: &str, value: &str, secret: String| Http {
+        host: host.to_string(),
+        header: "Authorization".to_string(),
+        value: value.to_string(),
+        secret: SecretSource::Value(Hidden(secret)),
+    };
+    let basic = data_encoding::BASE64.encode(format!("x-access-token:{token}").as_bytes());
+    let mut rules: Vec<Http> = ["api.github.com", "uploads.github.com", "raw.githubusercontent.com"]
+        .iter()
+        .map(|host| rule(host, "Bearer {secret}", token.to_string()))
+        .collect();
+    rules.push(rule("github.com", "Basic {secret}", basic));
+    rules
+}
+
 pub(crate) struct Shared {
     client: String,
     policy: Policy,
@@ -146,8 +167,15 @@ impl Shared {
                 secret: SecretSource::ClaudeCodeLogin,
             }));
         }
-        for (name, value) in &env {
+        if let Some(github) = &policy.github {
+            env.push(("GH_TOKEN".to_string(), GITHUB_DUMMY.to_string()));
+            policy.http.extend(github_rules(&github.token.read().map_err(|e| io::Error::other(format!("github token: {e}")))?));
+        }
+        for (i, (name, value)) in env.iter().enumerate() {
             env::check(name, value).map_err(io::Error::other)?;
+            if env[..i].iter().any(|(other, _)| other == name) {
+                return Err(io::Error::other(format!("{name} is set by two apps")));
+            }
         }
         let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
         let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
@@ -534,6 +562,23 @@ mod tests {
 
     fn policy(toml: &str) -> Policy {
         toml::from_str(toml).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn github_app_inserts_the_token_and_gives_clients_a_dummy() {
+        let (cert, key) = http::Ca::generate();
+        let ca = Arc::new(http::Ca::new(&cert, &key).unwrap());
+        let p = policy("[github]\ntoken.command = [\"printf\", \"gho_real\"]");
+        let shared = Shared::new("c".into(), p, Some(ca)).unwrap();
+        assert_eq!(shared.env, vec![("GH_TOKEN".to_string(), GITHUB_DUMMY.to_string())]);
+        let header = |host: &str| shared.http.as_ref().unwrap().headers[shared.policy.http_rule(host).unwrap()].1.get().unwrap();
+        assert_eq!(header("api.github.com"), "Bearer gho_real");
+        assert_eq!(header("raw.githubusercontent.com"), "Bearer gho_real");
+        // "x-access-token:gho_real" in base64
+        assert_eq!(header("github.com"), "Basic eC1hY2Nlc3MtdG9rZW46Z2hvX3JlYWw=");
+        assert!(shared.policy.http_rule("gist.github.com").is_none());
+        assert!(Shared::new("c".into(), policy("[github]\ntoken.command = [\"false\"]"), None).is_err());
     }
 
     fn sock(s: &str) -> SocketAddr {
