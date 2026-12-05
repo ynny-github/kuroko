@@ -1207,7 +1207,6 @@ dependencies = [
  "kuroko-shared",
  "kuroko-tun",
  "tokio",
- "toml",
 ]
 
 [[package]]

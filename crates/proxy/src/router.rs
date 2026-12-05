@@ -147,9 +147,9 @@ pub(crate) struct Shared {
     policy: Policy,
     pool: Mutex<FakeIpPool>,
     /// The keys this client's ssh-agent signs with, loaded once at startup.
-    ssh_keys: Vec<sshagent::Key>,
+    ssh_keys: Arc<Vec<sshagent::Key>>,
     /// Present when the policy has `http` rules.
-    http: Option<http::Inserter>,
+    http: Option<Arc<http::Inserter>>,
     /// Environment variables for the client's tools, sent when it connects.
     pub(crate) env: Vec<(String, String)>,
 }
@@ -178,18 +178,24 @@ impl Shared {
                 return Err(io::Error::other(format!("{name} is set by two apps")));
             }
         }
-        let ssh_keys = sshagent::load(&policy.ssh_agent).map_err(io::Error::other)?;
+        let ssh_keys = Arc::new(sshagent::load(&policy.ssh_agent).map_err(io::Error::other)?);
         let http = match (policy.http.is_empty(), ca) {
             (true, _) => None,
             (false, None) => return Err(io::Error::other("http rules need the proxy's CA")),
             (false, Some(ca)) => {
                 let upstream = http::upstream_config().map_err(io::Error::other)?;
-                Some(http::Inserter::new(&policy.http, ca, upstream).map_err(io::Error::other)?)
+                Some(Arc::new(http::Inserter::new(&policy.http, ca, upstream).map_err(io::Error::other)?))
             }
         };
         Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_keys, http, env }))
     }
 
+
+    /// Another client under the same rules and secrets, with its own stand-in addresses.
+    pub(crate) fn named(&self, client: String) -> Arc<Self> {
+        let (policy, ssh_keys, http, env) = (self.policy.clone(), self.ssh_keys.clone(), self.http.clone(), self.env.clone());
+        Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_keys, http, env })
+    }
 
     fn decide(&self, dst: SocketAddr) -> Result<Target, &'static str> {
         decide(dst, &self.policy, &self.pool.lock().unwrap())

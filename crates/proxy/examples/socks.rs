@@ -258,11 +258,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let path = args.next().ok_or("usage: socks <config.toml> [client]")?;
     let client = args.next().unwrap_or_else(|| "default".into());
-    let mut config: Config = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    let policy = config.client.remove(&client).ok_or("no such client in the config")?;
+    let config: Config = std::fs::read_to_string(&path)?.parse()?;
 
     let (router_side, client_side) = tokio::io::duplex(1 << 20);
-    tokio::spawn(kuroko::router::run(router_side, client, policy, None));
+    tokio::spawn(kuroko::router::run(router_side, client, config.policy, None));
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(drive(client_side, cmd_rx));
 

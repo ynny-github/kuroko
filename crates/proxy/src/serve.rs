@@ -28,7 +28,8 @@ struct Proxy {
     /// Sent to each client on joining, for it to trust.
     ca_pem: String,
     acceptor: TlsAcceptor,
-    clients: HashMap<String, Arc<Shared>>,
+    /// The rules and loaded secrets every client gets; each copy keeps its own state.
+    rules: Arc<Shared>,
     /// The one live connection per client name, so a newer one can end it.
     active: Mutex<HashMap<String, (u64, AbortHandle)>>,
     next: AtomicU64,
@@ -42,17 +43,14 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
         return Err(io::Error::other("the proxy's CA certificate is too long to hand to clients"));
     }
     let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
-    let mut clients = HashMap::new();
-    for (name, policy) in config.client {
-        let shared = Shared::new(name.clone(), policy, Some(ca.clone()))?;
-        // Larger than the client reads, it would be cut off: refuse to start instead.
-        if kuroko_shared::env::encode(&shared.env).len() > kuroko_shared::join::ENV_LIMIT {
-            return Err(io::Error::other(format!("client {name}: the environment list is too long")));
-        }
-        clients.insert(name, shared);
+    // Loaded once here, so a secret that cannot be read stops the proxy at startup.
+    let rules = Shared::new(String::new(), config.policy, Some(ca))?;
+    // Larger than the client reads, it would be cut off: refuse to start instead.
+    if kuroko_shared::env::encode(&rules.env).len() > kuroko_shared::join::ENV_LIMIT {
+        return Err(io::Error::other("the environment list is too long"));
     }
     eprintln!("kuroko: listening on {}, proxy id {}", listener.local_addr()?, me.id);
-    let proxy = Arc::new(Proxy { state, ca_pem: ca_cert, acceptor, clients, active: Mutex::default(), next: AtomicU64::new(0) });
+    let proxy = Arc::new(Proxy { state, ca_pem: ca_cert, acceptor, rules, active: Mutex::default(), next: AtomicU64::new(0) });
     loop {
         let (tcp, src) = listener.accept().await?;
         // shortcut: no cap on connections still in the handshake (each lasts at most 10s), add one before listening beyond a trusted network
@@ -72,7 +70,7 @@ async fn handle(proxy: Arc<Proxy>, tcp: TcpStream, src: SocketAddr) {
     };
     log(Some(&name), src, "allow", "");
 
-    let shared = proxy.clients[&name].clone();
+    let shared = proxy.rules.named(name.clone());
     let watcher = proxy.clone();
     let (watched, watched_id) = (name.clone(), id.clone());
     let task = tokio::spawn(async move {
@@ -113,13 +111,12 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
 
     let decided = match Hello::parse(&hello) {
         Some(Hello::Join(secret)) => match proxy.state.redeem(secret, now) {
-            Some(name) if proxy.clients.contains_key(&name) => proxy.state.record(&name, &id, now).map(|_| name).map_err(|e| e.to_string()),
-            Some(name) => Err(format!("no rules for client {name}")),
+            Some(name) => proxy.state.record(&name, &id, now).map(|_| name).map_err(|e| e.to_string()),
             None => Err("the invitation is unknown, used or expired".to_string()),
         },
         Some(Hello::Resume) => match proxy.state.lookup(&id, now) {
-            Some(name) if proxy.clients.contains_key(&name) => Ok(name),
-            _ => Err("this key has not joined, or was revoked or expired".to_string()),
+            Some(name) => Ok(name),
+            None => Err("this key has not joined, or was revoked or expired".to_string()),
         },
         None => Err("unexpected opening message".to_string()),
     };
@@ -127,7 +124,7 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
         Ok(name) => {
             write_frame(&mut stream, Reply::Ok(&name).encode().as_bytes()).await.map_err(|e| e.to_string())?;
             write_frame(&mut stream, proxy.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
-            let env = kuroko_shared::env::encode(&proxy.clients[&name].env);
+            let env = kuroko_shared::env::encode(&proxy.rules.env);
             write_frame(&mut stream, env.as_bytes()).await.map_err(|e| e.to_string())?;
             Ok((stream, name, id))
         }

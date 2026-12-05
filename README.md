@@ -44,7 +44,7 @@ kuroko uninstall                      # 止めて、登録を外す
 
 ### client を参加させる
 
-proxy の側で、client の名前を指定して招待を出します。名前は設定の `[client.<名前>]` に書いておきます。
+proxy の側で、client の名前を指定して招待を出します。規則はすべての client に共通なので、名前は設定に書かなくてかまいません。名前は、参加の記録、取り消し(`kuroko revoke`)、ログで client を見分けるのに使います。
 招待は 5 分間有効で、1 回だけ使えます。
 
 ```sh
@@ -96,7 +96,6 @@ kuroko revoke /path/to/kuroko.toml agent-mac
 エージェントの名前解決が kuroko を通らない環境(同じマシンの別ユーザーなど)では、接続は本物の IP 宛てに届きます。その場合は `sniff` を有効にします。
 
 ```toml
-[client.agent-mac]
 sniff = true
 ssh = ["github.com"]   # ssh は名前で許す(下の「ssh に proxy の鍵で署名させる」)
 ```
@@ -111,10 +110,10 @@ ssh = ["github.com"]   # ssh は名前で許す(下の「ssh に proxy の鍵で
 ```toml
 listen = "127.0.0.1:7000"   # 省略可
 
-[client.default.dns]
+[dns]
 deny = ["evil.example.com", "*.tracker.example"]
 
-[[client.default.allow_ip]]
+[[allow_ip]]
 cidr = "192.168.1.10/32"
 port = 5432              # 省略するとすべてのポート
 ```
@@ -137,7 +136,7 @@ port = 5432              # 省略するとすべてのポート
 ## HTTPS の要求に secret を挿入する
 
 ```toml
-[[client.agent-mac.http]]
+[[http]]
 host = "api.github.com"          # *.example.com も書ける
 header = "Authorization"
 value = "Bearer {secret}"        # {secret} の位置に secret が入る
@@ -164,7 +163,7 @@ proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作�
 ## Claude Code に proxy のユーザーのログインを使わせる
 
 ```toml
-[client.default.claude-code]
+[claude-code]
 ```
 
 client の Claude Code は、proxy を動かしているユーザーの Claude Code のサブスクリプションのログインで動きます。client にはダミーのトークンしか置かれません(ADR 0008)。
@@ -178,7 +177,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 ## gh と git に proxy のユーザーの GitHub のログインを使わせる
 
 ```toml
-[client.default.github]
+[github]
 # token.command = ["gh", "auth", "token"]   # 省略時。token.file = "..." も書ける
 ```
 
@@ -190,10 +189,9 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 ## ssh に proxy の鍵で署名させる
 
 ```toml
-[client.default]
 ssh = ["github.com", "*.example.com", "git.example.org:2222"]   # ssh で接続してよい先。ポートは省略すると 22
 
-[[client.default.ssh_agent]]
+[[ssh_agent]]
 key.file = "/path/to/id_ed25519"   # key.command = [...] も書ける。起動時に 1 回読む
 ```
 

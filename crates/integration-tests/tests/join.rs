@@ -26,7 +26,7 @@ async fn start() -> Proxy {
     let dir = std::env::temp_dir().join(format!("kuroko-join-{}-{}", std::process::id(), rand_suffix()));
     let state = State::open(&dir).unwrap();
     let id = state.proxy_identity().unwrap().id;
-    let config: Config = toml::from_str("[client.a]\n[client.b]\n").unwrap();
+    let config: Config = "".parse().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     tokio::spawn(serve(listener, State::open(&dir).unwrap(), config));
@@ -65,14 +65,16 @@ async fn invitation_joins_once_and_the_key_alone_reconnects() {
 }
 
 #[tokio::test]
-async fn expired_made_up_and_ruleless_invitations_are_refused() {
+async fn expired_and_made_up_invitations_are_refused() {
     let proxy = start().await;
     let me = Identity::generate();
     let old = proxy.state.invite("b", unix_now() - 3600).unwrap();
     refused(connect(&proxy.address, &proxy.id, &me, Hello::Join(&old)).await);
     refused(connect(&proxy.address, &proxy.id, &me, Hello::Join("NOT-A-SECRET")).await);
-    let ghost = proxy.state.invite("ghost", unix_now()).unwrap();
-    assert!(refused(connect(&proxy.address, &proxy.id, &me, Hello::Join(&ghost)).await).contains("no rules"));
+    // Every client gets the same rules, so any name can be invited.
+    let any = proxy.state.invite("any-name", unix_now()).unwrap();
+    let (_, Joined { name, .. }) = connect(&proxy.address, &proxy.id, &me, Hello::Join(&any)).await.unwrap();
+    assert_eq!(name, "any-name");
 }
 
 #[tokio::test]

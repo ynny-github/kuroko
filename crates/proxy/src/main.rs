@@ -1,4 +1,3 @@
-use kuroko_shared::check_name;
 use kuroko_shared::join::Invitation;
 use kuroko::policy::Config;
 use kuroko::state::{INVITATION_TTL, State, unix_now};
@@ -20,10 +19,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:7000";
 
 fn load(path: &str) -> Result<(Config, State), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let config: Config = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    for name in config.client.keys() {
-        check_name(name).map_err(|e| format!("{path}: {e}"))?;
-    }
+    let config: Config = text.parse().map_err(|e| format!("{path}: {e}"))?;
     let dir = Path::new(path).parent().unwrap_or(Path::new(".")).join("state");
     let state = State::open(&dir).map_err(|e| e.to_string())?;
     Ok((config, state))
@@ -48,9 +44,6 @@ async fn run() -> Result<(), String> {
         }
         ["invite", config, name] | ["invite", config, name, _] => {
             let (config_parsed, state) = load(config)?;
-            if !config_parsed.client.contains_key(name) {
-                return Err(format!("{config}: no [client.{name}] section"));
-            }
             let address = match args.get(3) {
                 Some(address) => address.to_string(),
                 None => config_parsed.listen.unwrap_or_else(|| DEFAULT_LISTEN.into()),

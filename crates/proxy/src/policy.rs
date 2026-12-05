@@ -1,16 +1,33 @@
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::net::IpAddr;
 
-#[derive(Deserialize, Default, Debug)]
-#[serde(deny_unknown_fields)]
+/// The proxy's settings: where it listens, its log, and the rules. Every client
+/// gets the same rules; rules per client are left until they are needed.
+#[derive(Default, Debug)]
 pub struct Config {
     /// Where `kuroko serve` accepts clients. Defaults to 127.0.0.1:7000.
     pub listen: Option<String>,
-    #[serde(default)]
-    pub client: HashMap<String, Policy>,
-    #[serde(default)]
     pub log: Log,
+    /// Everything else at the top level of the file.
+    pub policy: Policy,
+}
+
+impl std::str::FromStr for Config {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Config, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Own {
+            listen: Option<String>,
+            #[serde(default)]
+            log: Log,
+        }
+        let mut rules: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+        let own: toml::Table = ["listen", "log"].iter().filter_map(|key| Some((key.to_string(), rules.remove(*key)?))).collect();
+        let own: Own = own.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+        let policy: Policy = rules.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+        Ok(Config { listen: own.listen, log: own.log, policy })
+    }
 }
 
 /// How `kuroko serve --log` rotates its file.
@@ -372,12 +389,14 @@ mod tests {
 
     #[test]
     fn config_rejects_unknown_keys() {
-        assert!(toml::from_str::<Config>("[client.a]\ntypo = 1").is_err());
-        let c: Config = toml::from_str("[client.a]\n[client.b.dns]\ndeny = [\"x\"]").unwrap();
-        assert_eq!(c.client.len(), 2);
+        assert!("typo = 1".parse::<Config>().is_err());
+        assert!("[client.a]\nsniff = true".parse::<Config>().is_err(), "rules are no longer per client");
+        let c: Config = "listen = \"127.0.0.1:1\"\nsniff = true\n[dns]\ndeny = [\"x\"]".parse().unwrap();
+        assert_eq!(c.listen.as_deref(), Some("127.0.0.1:1"));
+        assert!(c.policy.sniff && c.policy.host_denied("x"));
         assert_eq!(c.log, Log { max_mb: 10, keep: 2 });
-        let c: Config = toml::from_str("[log]\nkeep = 0").unwrap();
+        let c: Config = "[log]\nkeep = 0".parse().unwrap();
         assert_eq!(c.log, Log { max_mb: 10, keep: 0 });
-        assert!(toml::from_str::<Config>("[log]\nsize = 1").is_err());
+        assert!("[log]\nsize = 1".parse::<Config>().is_err());
     }
 }
