@@ -25,6 +25,23 @@ kuroko serve /path/to/kuroko.toml
 設定の `listen`(既定 `127.0.0.1:7000`)で、client からの TLS の接続を待ち受けます。
 proxy の鍵、招待、参加の記録は、設定ファイルの隣の `state/` に置きます。このフォルダーは proxy を動かすユーザーだけが読み書きできる権限(`chmod 700`)でなければなりません。
 
+ログインしたときに自動で動かすには、proxy を動かすユーザーで(`sudo` なしで)登録します。macOS では launchd のユーザーのエージェントになり、ログは `~/Library/Logs/kuroko.log` に出ます。ログは大きくなると `kuroko.log.1`、`kuroko.log.2` と送られ、それより古いものは消えます(`kuroko serve --log <file>` と同じ)。大きさと残す数は設定で変えられます。
+
+```toml
+[log]
+max_mb = 10   # これを超えたら新しいファイルにする(既定 10)
+keep = 2      # 書いているもののほかに残す古いファイルの数(既定 2。0 なら残さない)
+```
+
+```sh
+kuroko install /path/to/kuroko.toml   # 登録して、すぐに起動する
+kuroko uninstall                      # 止めて、登録を外す
+```
+
+- 登録したときの `PATH` で動くので、`claude` や secret を読むコマンドは、登録したシェルで見つかるものが使われます。
+- 実行ファイルの場所を記録するので、kuroko を別の場所に入れ直したら登録し直してください。設定を変えたときは `launchctl kickstart -k gui/$(id -u)/kuroko.serve` で再起動します。
+- Linux と Windows にはまだ対応していません。
+
 ### client を参加させる
 
 proxy の側で、client の名前を指定して招待を出します。名前は設定の `[client.<名前>]` に書いておきます。

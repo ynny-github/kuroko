@@ -6,9 +6,11 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage:
-  kuroko serve <config.toml>                      run the proxy
+  kuroko serve <config.toml> [--log <file>]       run the proxy; --log writes to a file rotated by size
   kuroko invite <config.toml> <client> [address]  print a one-time invitation for <client>
   kuroko revoke <config.toml> <client>            end <client>'s membership
+  kuroko install <config.toml>                    run kuroko serve at login, as this user (macOS)
+  kuroko uninstall                                stop running it at login
 
 State (the proxy's key, invitations, joined clients) lives in state/ next to the config.
 [address] is where the client reaches the proxy; it defaults to the config's listen.";
@@ -30,8 +32,15 @@ async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args[..] {
-        ["serve", config] => {
+        ["serve", config] | ["serve", config, "--log", _] => {
+            // Before loading, so a broken config is reported in the log too.
+            if let Some(log) = args.get(3) {
+                kuroko::logfile::redirect_stderr(Path::new(log)).map_err(|e| format!("{log}: {e}"))?;
+            }
             let (config, state) = load(config)?;
+            if let Some(log) = args.get(3) {
+                tokio::spawn(kuroko::logfile::keep_rotating(log.into(), config.log.max_mb, config.log.keep));
+            }
             let address = config.listen.clone().unwrap_or_else(|| DEFAULT_LISTEN.into());
             let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("{address}: {e}"))?;
             kuroko::serve::serve(listener, state, config).await.map_err(|e| e.to_string())
@@ -62,6 +71,11 @@ async fn run() -> Result<(), String> {
             }
             Ok(())
         }
+        ["install", config] => {
+            load(config)?;
+            kuroko::service::install(Path::new(config))
+        }
+        ["uninstall"] => kuroko::service::uninstall(),
         _ => Err(USAGE.into()),
     }
 }

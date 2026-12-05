@@ -9,6 +9,34 @@ pub struct Config {
     pub listen: Option<String>,
     #[serde(default)]
     pub client: HashMap<String, Policy>,
+    #[serde(default)]
+    pub log: Log,
+}
+
+/// How `kuroko serve --log` rotates its file.
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    /// A file is rotated once it passes this many megabytes.
+    #[serde(default = "log_max_mb")]
+    pub max_mb: u64,
+    /// Rotated files kept besides the one being written; older ones are deleted.
+    #[serde(default = "log_keep")]
+    pub keep: usize,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Log { max_mb: log_max_mb(), keep: log_keep() }
+    }
+}
+
+fn log_max_mb() -> u64 {
+    10
+}
+
+fn log_keep() -> usize {
+    2
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -361,5 +389,9 @@ mod tests {
         assert!(toml::from_str::<Config>("[client.a]\ntypo = 1").is_err());
         let c: Config = toml::from_str("[client.a]\n[client.b.dns]\ndeny = [\"x\"]").unwrap();
         assert_eq!(c.client.len(), 2);
+        assert_eq!(c.log, Log { max_mb: 10, keep: 2 });
+        let c: Config = toml::from_str("[log]\nkeep = 0").unwrap();
+        assert_eq!(c.log, Log { max_mb: 10, keep: 0 });
+        assert!(toml::from_str::<Config>("[log]\nsize = 1").is_err());
     }
 }
