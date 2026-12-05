@@ -2,7 +2,7 @@
 //! signs SSH logins with them. Where a key can log in is wherever it is
 //! registered; where the client's ssh can connect is the `ssh` list.
 
-use crate::core::policy::SshKey;
+use super::KeyConfig;
 use russh::keys::signature::Signer;
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::private::KeypairData;
@@ -28,7 +28,7 @@ pub struct Key {
 }
 
 /// Loads every key at startup: one that cannot be read stops the proxy.
-pub fn load(rules: &[SshKey]) -> Result<Vec<Key>, String> {
+pub fn load(rules: &[KeyConfig]) -> Result<Vec<Key>, String> {
     rules
         .iter()
         .map(|rule| {
@@ -158,7 +158,7 @@ fn take_string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::core::policy::SecretSource;
+    use crate::core::secret::SecretSource;
     use russh::keys::signature::Verifier;
 
     fn string(bytes: &[u8]) -> Vec<u8> {
@@ -192,7 +192,7 @@ mod tests {
         let path = dir.join("user");
         let made = std::process::Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&path).status().unwrap();
         assert!(made.success());
-        let keys = load(&[SshKey { key: SecretSource::File(path) }]).unwrap();
+        let keys = load(&[KeyConfig { key: SecretSource::File(path) }]).unwrap();
         let public = keys[0].private.public_key().clone();
         let blob = keys[0].blob.clone();
 

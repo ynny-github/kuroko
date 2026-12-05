@@ -48,20 +48,22 @@ impl State {
         }
     }
 
-    /// The CA clients trust for hosts with `http` rules, as (certificate PEM, key PEM).
-    /// Kept across runs: clients trust this exact certificate.
-    pub fn proxy_ca(&self) -> io::Result<(String, String)> {
-        let (cert, key) = (self.dir.join("ca.pem"), self.dir.join("ca.key"));
-        match (fs::read_to_string(&cert), fs::read_to_string(&key)) {
-            (Ok(cert), Ok(key)) => Ok((cert, key)),
-            (Err(e), _) | (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => {
-                let (cert_pem, key_pem) = crate::features::http::Ca::generate();
-                write_private(&key, &key_pem)?;
-                write_private(&cert, &cert_pem)?;
-                Ok((cert_pem, key_pem))
-            }
+    /// The private files named, readable only by the proxy's user; made together by
+    /// `create` the first time, as (name, contents), and read back after that.
+    pub fn private_files(&self, names: &[&str], create: impl FnOnce() -> Vec<String>) -> io::Result<Vec<String>> {
+        let paths: Vec<PathBuf> = names.iter().map(|name| self.dir.join(name)).collect();
+        let read: Vec<io::Result<String>> = paths.iter().map(fs::read_to_string).collect();
+        if read.iter().all(Result::is_ok) {
+            return read.into_iter().collect();
         }
+        if let Some(Err(e)) = read.into_iter().find(|r| r.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::NotFound)) {
+            return Err(e);
+        }
+        let contents = create();
+        for (path, text) in paths.iter().zip(&contents) {
+            write_private(path, text)?;
+        }
+        Ok(contents)
     }
 
     /// Returns the secret; only its hash is stored.
@@ -236,12 +238,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn proxy_ca_is_created_once_then_kept() {
+    fn private_files_are_made_once_then_kept() {
         let (state, dir) = temp_state();
-        let first = state.proxy_ca().unwrap();
-        assert!(first.0.starts_with("-----BEGIN CERTIFICATE-----"));
-        assert_eq!(state.proxy_ca().unwrap(), first);
-        crate::features::http::Ca::new(&first.0, &first.1).unwrap();
+        let made = || vec!["key".to_string(), "cert".to_string()];
+        assert_eq!(state.private_files(&["a.key", "a.pem"], made).unwrap(), made());
+        let again = state.private_files(&["a.key", "a.pem"], || panic!("must not be made again")).unwrap();
+        assert_eq!(again, made());
+        let mode = fs::metadata(dir.join("a.key")).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
         fs::remove_dir_all(dir).unwrap();
     }
 

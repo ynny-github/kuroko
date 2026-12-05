@@ -3,11 +3,8 @@
 
 use kuroko_shared::join::identity::peer_id;
 use kuroko_shared::join::{HELLO_LIMIT, Hello, Reply, read_frame, write_frame};
-use crate::core::policy::Config;
-use crate::features::http::Ca;
-use crate::core::router::{Shared, log_line, run_with};
+use crate::core::router::{Client, Destinations, Plugins, log_line, run};
 use crate::core::state::{State, unix_now};
-use crate::features::join::tls;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -23,34 +20,38 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How soon a revoked or replaced client is cut off.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
+/// What serving needs, put together by the composition root.
+pub struct Setup {
+    pub acceptor: TlsAcceptor,
+    /// The proxy's id, for the log.
+    pub id: String,
+    /// Sent to each client on joining, for it to trust.
+    pub ca_pem: String,
+    /// Sent to each client on joining, for its tools.
+    pub env: Vec<(String, String)>,
+    /// The rules for one more client, each with its own state.
+    pub destinations: Box<dyn Fn() -> Box<dyn Destinations> + Send + Sync>,
+    pub plugins: Arc<Plugins>,
+}
+
 struct Proxy {
     state: State,
-    /// Sent to each client on joining, for it to trust.
-    ca_pem: String,
-    acceptor: TlsAcceptor,
-    /// The rules and loaded secrets every client gets; each copy keeps its own state.
-    rules: Arc<Shared>,
+    setup: Setup,
     /// The one live connection per client name, so a newer one can end it.
     active: Mutex<HashMap<String, (u64, AbortHandle)>>,
     next: AtomicU64,
 }
 
-pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::Result<()> {
-    let me = state.proxy_identity()?;
-    let acceptor = TlsAcceptor::from(Arc::new(tls::server_config(&me).map_err(io::Error::other)?));
-    let (ca_cert, ca_key) = state.proxy_ca()?;
-    if ca_cert.len() > kuroko_shared::join::CA_LIMIT {
+pub async fn serve(listener: TcpListener, state: State, setup: Setup) -> io::Result<()> {
+    // Larger than the client reads, they would be cut off: refuse to start instead.
+    if setup.ca_pem.len() > kuroko_shared::join::CA_LIMIT {
         return Err(io::Error::other("the proxy's CA certificate is too long to hand to clients"));
     }
-    let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
-    // Loaded once here, so a secret that cannot be read stops the proxy at startup.
-    let rules = Shared::new(String::new(), config.policy, Some(ca))?;
-    // Larger than the client reads, it would be cut off: refuse to start instead.
-    if kuroko_shared::env::encode(&rules.env).len() > kuroko_shared::join::ENV_LIMIT {
+    if kuroko_shared::env::encode(&setup.env).len() > kuroko_shared::join::ENV_LIMIT {
         return Err(io::Error::other("the environment list is too long"));
     }
-    eprintln!("kuroko: listening on {}, proxy id {}", listener.local_addr()?, me.id);
-    let proxy = Arc::new(Proxy { state, ca_pem: ca_cert, acceptor, rules, active: Mutex::default(), next: AtomicU64::new(0) });
+    eprintln!("kuroko: listening on {}, proxy id {}", listener.local_addr()?, setup.id);
+    let proxy = Arc::new(Proxy { state, setup, active: Mutex::default(), next: AtomicU64::new(0) });
     loop {
         let (tcp, src) = listener.accept().await?;
         // shortcut: no cap on connections still in the handshake (each lasts at most 10s), add one before listening beyond a trusted network
@@ -70,11 +71,11 @@ async fn handle(proxy: Arc<Proxy>, tcp: TcpStream, src: SocketAddr) {
     };
     log(Some(&name), src, "allow", "");
 
-    let shared = proxy.rules.named(name.clone());
+    let client = Client::new(name.clone(), (proxy.setup.destinations)(), proxy.setup.plugins.clone());
     let watcher = proxy.clone();
     let (watched, watched_id) = (name.clone(), id.clone());
     let task = tokio::spawn(async move {
-        let routed = run_with(stream, shared);
+        let routed = run(stream, client);
         let watch = async {
             loop {
                 tokio::time::sleep(CHECK_INTERVAL).await;
@@ -102,7 +103,7 @@ async fn handle(proxy: Arc<Proxy>, tcp: TcpStream, src: SocketAddr) {
 
 /// The handshake and the opening message. On refusal the client is told why.
 async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, String, String), String> {
-    let mut stream = proxy.acceptor.accept(tcp).await.map_err(|e| format!("tls: {e}"))?;
+    let mut stream = proxy.setup.acceptor.accept(tcp).await.map_err(|e| format!("tls: {e}"))?;
     let cert = stream.get_ref().1.peer_certificates().and_then(|certs| certs.first());
     let id = peer_id(cert.ok_or("no client key")?).map_err(|e| e.to_string())?;
     let hello = read_frame(&mut stream, HELLO_LIMIT).await.map_err(|e| e.to_string())?;
@@ -123,8 +124,8 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
     match decided {
         Ok(name) => {
             write_frame(&mut stream, Reply::Ok(&name).encode().as_bytes()).await.map_err(|e| e.to_string())?;
-            write_frame(&mut stream, proxy.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
-            let env = kuroko_shared::env::encode(&proxy.rules.env);
+            write_frame(&mut stream, proxy.setup.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
+            let env = kuroko_shared::env::encode(&proxy.setup.env);
             write_frame(&mut stream, env.as_bytes()).await.map_err(|e| e.to_string())?;
             Ok((stream, name, id))
         }

@@ -1,5 +1,5 @@
 use kuroko_shared::join::Invitation;
-use kuroko::core::policy::Config;
+use kuroko::app::Config;
 use kuroko::core::state::{INVITATION_TTL, State, unix_now};
 use std::net::SocketAddr;
 use std::path::Path;
@@ -40,7 +40,7 @@ async fn run() -> Result<(), String> {
             }
             let address = config.listen.clone().unwrap_or_else(|| DEFAULT_LISTEN.into());
             let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("{address}: {e}"))?;
-            kuroko::core::serve::serve(listener, state, config).await.map_err(|e| e.to_string())
+            kuroko::app::serve(listener, state, config).await.map_err(|e| e.to_string())
         }
         ["invite", config, name] | ["invite", config, name, _] => {
             let (config_parsed, state) = load(config)?;

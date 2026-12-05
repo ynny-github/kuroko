@@ -1,19 +1,39 @@
 //! The `claude-code` app (ADR 0008): requests to Anthropic carry the Claude Code
 //! subscription login of the user running the proxy, and clients get only a dummy.
 
+use super::App;
+use crate::core::insert::{Rule, Secret};
 use hyper::header::HeaderValue;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The hosts whose `Authorization` carries the login.
-pub const HOSTS: [&str; 2] = ["api.anthropic.com", "mcp-proxy.anthropic.com"];
+const HOSTS: [&str; 2] = ["api.anthropic.com", "mcp-proxy.anthropic.com"];
 /// What clients hold instead of the login's token.
 const DUMMY: &str = "sk-ant-oat01-kuroko-dummy";
 /// Claude Code refreshes a token only once it is this close to expiring.
 const MARGIN_MS: u64 = 5 * 60 * 1000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The app's settings. None yet: the login is the proxy user's.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {}
+
+/// Requests to Anthropic carry the login; clients get a dummy and the login's scopes.
+pub fn app(_: &Config) -> Result<App, String> {
+    let login = login()?;
+    let rules = HOSTS.iter().map(|host| Rule::looked_up(host, "Authorization", login.clone())).collect::<Result<_, _>>()?;
+    Ok(App { rules, env: login.env() })
+}
+
+impl Secret for Login {
+    fn value(&self) -> Option<HeaderValue> {
+        self.header()
+    }
+}
 
 #[derive(Deserialize)]
 struct Stored {

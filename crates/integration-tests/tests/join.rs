@@ -3,8 +3,8 @@
 use kuroko_shared::join::identity::Identity;
 use kuroko_shared::join::Hello;
 use kuroko_tun::join::{JoinError, Joined, connect};
-use kuroko::core::policy::Config;
-use kuroko::core::serve::{CHECK_INTERVAL, serve};
+use kuroko::app::{Config, serve};
+use kuroko::core::serve::CHECK_INTERVAL;
 use kuroko::core::state::{State, unix_now};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;

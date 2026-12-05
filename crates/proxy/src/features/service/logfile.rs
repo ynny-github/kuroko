@@ -9,6 +9,32 @@ use std::time::Duration;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
+/// `[log]`: how `kuroko serve --log` rotates its file.
+#[derive(serde::Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Log {
+    /// A file is rotated once it passes this many megabytes.
+    #[serde(default = "log_max_mb")]
+    pub max_mb: u64,
+    /// Rotated files kept besides the one being written; older ones are deleted.
+    #[serde(default = "log_keep")]
+    pub keep: usize,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Log { max_mb: log_max_mb(), keep: log_keep() }
+    }
+}
+
+fn log_max_mb() -> u64 {
+    10
+}
+
+fn log_keep() -> usize {
+    2
+}
+
 unsafe extern "C" {
     fn dup2(from: i32, to: i32) -> i32;
 }

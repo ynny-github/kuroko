@@ -1,5 +1,5 @@
-use crate::features::network::fakeip::FakeIpPool;
-use crate::core::policy::Policy;
+use super::fakeip::FakeIpPool;
+use super::rules::Rules;
 use simple_dns::rdata::{A, AAAA, RData};
 use simple_dns::{CLASS, Packet, PacketFlag, QCLASS, QTYPE, RCODE, ResourceRecord, TYPE};
 
@@ -12,14 +12,14 @@ pub struct Answer {
 /// Answers a query without asking anyone: A and AAAA records get a stand-in address,
 /// denied names get NXDOMAIN, everything else gets an empty answer.
 /// Returns None for input that is not a usable query.
-pub fn answer(query: &[u8], policy: &Policy, pool: &mut FakeIpPool) -> Option<Answer> {
+pub fn answer(query: &[u8], rules: &Rules, pool: &mut FakeIpPool) -> Option<Answer> {
     let query = Packet::parse(query).ok()?;
     if query.has_flags(PacketFlag::RESPONSE) {
         return None;
     }
     let question = query.questions.first()?.clone();
     let name = question.qname.to_string();
-    let denied = !policy.name_reachable(&name);
+    let denied = !rules.name_reachable(&name);
 
     let mut reply = Packet::new_reply(query.id());
     reply.set_flags(PacketFlag::RECURSION_DESIRED | PacketFlag::RECURSION_AVAILABLE);
@@ -55,15 +55,15 @@ mod tests {
         packet.build_bytes_vec().unwrap()
     }
 
-    fn deny(names: &[&str]) -> Policy {
+    fn deny(names: &[&str]) -> Rules {
         let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
-        toml::from_str(&format!("[network]\ndeny = [{}]", names.join(", "))).unwrap()
+        Rules::new(toml::from_str(&format!("deny = [{}]", names.join(", "))).unwrap(), &[]).unwrap()
     }
 
     #[test]
     fn a_query_gets_stand_in_address() {
         let mut pool = FakeIpPool::default();
-        let out = answer(&query("example.com", TYPE::A), &Policy::default(), &mut pool).unwrap();
+        let out = answer(&query("example.com", TYPE::A), &deny(&[]), &mut pool).unwrap();
         assert!(!out.denied);
         assert_eq!(out.name, "example.com");
         let reply = Packet::parse(&out.bytes).unwrap();
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn aaaa_query_gets_stand_in_address_for_the_same_name() {
         let mut pool = FakeIpPool::default();
-        let out = answer(&query("example.com", TYPE::AAAA), &Policy::default(), &mut pool).unwrap();
+        let out = answer(&query("example.com", TYPE::AAAA), &deny(&[]), &mut pool).unwrap();
         let reply = Packet::parse(&out.bytes).unwrap();
         let RData::AAAA(a) = &reply.answers[0].rdata else { panic!("not an AAAA record") };
         let ip = Ipv6Addr::from(a.address);
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn other_record_types_get_an_empty_answer() {
         let mut pool = FakeIpPool::default();
-        let out = answer(&query("example.com", TYPE::MX), &Policy::default(), &mut pool).unwrap();
+        let out = answer(&query("example.com", TYPE::MX), &deny(&[]), &mut pool).unwrap();
         let reply = Packet::parse(&out.bytes).unwrap();
         assert_eq!(reply.rcode(), RCODE::NoError);
         assert!(reply.answers.is_empty());
@@ -113,9 +113,9 @@ mod tests {
     #[test]
     fn garbage_and_responses_are_ignored() {
         let mut pool = FakeIpPool::default();
-        assert!(answer(b"\x00\x01", &Policy::default(), &mut pool).is_none());
+        assert!(answer(b"\x00\x01", &deny(&[]), &mut pool).is_none());
         let mut response = query("example.com", TYPE::A);
         response[2] |= 0x80;
-        assert!(answer(&response, &Policy::default(), &mut pool).is_none());
+        assert!(answer(&response, &deny(&[]), &mut pool).is_none());
     }
 }

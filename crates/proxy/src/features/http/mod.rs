@@ -1,8 +1,15 @@
-//! Opens TLS for hosts with an `http` rule, sets the rule's header (carrying a
-//! secret) on each request, and re-sends the request to the real host over TLS
-//! that is verified against the proxy host's own trust store.
+//! Inserting secrets into HTTPS requests (ADR 0007): the proxy's CA, the rules the
+//! config file writes, and the interceptor that opens a client's HTTPS with a
+//! certificate from the CA, sets each rule's header, and goes on over verified HTTPS.
 
-use crate::core::policy::{Http, SecretSource};
+use crate::core::insert::{Rule, Secret};
+use crate::core::names::matches;
+use crate::core::router::{CONNECT_TIMEOUT, Client, Conn, Interceptor, Stream, Task};
+use crate::core::secret::SecretSource;
+use crate::core::state::State;
+use serde::Deserialize;
+use std::io;
+use tokio::io::AsyncReadExt;
 use hyper::body::Incoming;
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::service::service_fn;
@@ -103,52 +110,125 @@ pub fn upstream_config_with(roots: RootCertStore) -> Result<Arc<ClientConfig>, S
     Ok(Arc::new(config))
 }
 
-/// A header's value: fixed at startup, or looked up for each request.
-#[derive(Clone)]
-pub enum Value {
-    Fixed(HeaderValue),
-    ClaudeCode(Arc<crate::features::apps::claude_code::Login>),
+/// A rule as the config file writes it: `{secret}` in `value` is replaced by the secret.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct RuleConfig {
+    pub host: String,
+    pub header: String,
+    pub value: String,
+    pub secret: SecretSource,
 }
 
-impl Value {
-    pub fn get(&self) -> Option<HeaderValue> {
-        match self {
-            Value::Fixed(value) => Some(value.clone()),
-            Value::ClaudeCode(login) => login.header(),
+impl RuleConfig {
+    /// Reads the secret now: one that cannot be read stops the proxy at startup.
+    pub fn rule(&self) -> Result<Rule, String> {
+        if !self.value.contains("{secret}") {
+            return Err(format!("http rule for {}: value must contain {{secret}}", self.host));
         }
+        let secret = self.secret.read().map_err(|e| format!("http rule for {}: {e}", self.host))?;
+        Rule::fixed(&self.host, &self.header, &self.value.replace("{secret}", &secret))
     }
 }
 
-/// Everything one client needs to insert secrets: loaded once at startup.
+/// The proxy's CA, made on first use and kept in the state folder, and its certificate (PEM).
+pub fn load_ca(state: &State) -> io::Result<(Arc<Ca>, String)> {
+    let files = state.private_files(&["ca.key", "ca.pem"], || {
+        let (cert, key) = Ca::generate();
+        vec![key, cert]
+    })?;
+    let ca = Ca::new(&files[1], &files[0]).map_err(io::Error::other)?;
+    Ok((Arc::new(ca), files[1].clone()))
+}
+
+/// Takes connections to hosts with a rule and inserts the rule's header.
 pub struct Inserter {
-    pub ca: Arc<Ca>,
-    pub upstream: Arc<ClientConfig>,
-    /// The header to set, per `http` rule.
-    pub headers: Vec<(HeaderName, Value)>,
+    ca: Arc<Ca>,
+    upstream: Arc<ClientConfig>,
+    rules: Vec<Rule>,
 }
 
 impl Inserter {
-    pub fn new(rules: &[Http], ca: Arc<Ca>, upstream: Arc<ClientConfig>) -> Result<Inserter, String> {
-        let mut headers = Vec::new();
-        for rule in rules {
-            let fail = |what: &str| format!("http rule for {}: {what}", rule.host);
-            let name = HeaderName::from_bytes(rule.header.as_bytes()).map_err(|_| fail("invalid header name"))?;
-            if !rule.value.contains("{secret}") {
-                return Err(fail("value must contain {secret}"));
+    pub fn new(rules: Vec<Rule>, ca: Arc<Ca>, upstream: Arc<ClientConfig>) -> Inserter {
+        Inserter { ca, upstream, rules }
+    }
+}
+
+impl Interceptor for Inserter {
+    fn covers(&self, host: &str) -> bool {
+        self.rules.iter().any(|rule| matches(&rule.host, host))
+    }
+
+    fn serve(&self, stream: Stream, conn: Conn, client: Arc<Client>) -> Task {
+        let rule = self.rules.iter().find(|rule| matches(&rule.host, &conn.host)).cloned();
+        let (ca, upstream) = (self.ca.clone(), self.upstream.clone());
+        Box::pin(async move {
+            if let Some(rule) = rule {
+                intercept(ca, upstream, rule, stream, conn, client).await
             }
-            if rule.secret == SecretSource::ClaudeCodeLogin {
-                headers.push((name, Value::ClaudeCode(crate::features::apps::claude_code::login().map_err(|e| fail(&e))?)));
-                continue;
-            }
-            let secret = rule.secret.read().map_err(|e| fail(&e))?;
-            // Line breaks in a secret would otherwise start a new header: refuse rather than send.
-            let value = HeaderValue::from_str(&rule.value.replace("{secret}", &secret))
-                .map_err(|_| fail("the secret has characters a header cannot carry"))?;
-            let mut value = value;
-            value.set_sensitive(true);
-            headers.push((name, Value::Fixed(value)));
-        }
-        Ok(Inserter { ca, upstream, headers })
+        })
+    }
+}
+
+/// HTTPS to the real host, verified against the proxy host's trust store.
+async fn upstream_tls(
+    client: &Client,
+    upstream: Arc<ClientConfig>,
+    name: &str,
+    port: u16,
+) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+    let connect = async {
+        let addrs = client.resolve(&crate::core::router::Target::Host(name.to_string(), port)).await?;
+        let tcp = tokio::net::TcpStream::connect(&addrs[..]).await?;
+        let server = server_name(name).map_err(io::Error::other)?;
+        tokio_rustls::TlsConnector::from(upstream).connect(server, tcp).await
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(io::Error::other("connect timed out")))
+}
+
+/// The HTTPS port a request goes on to. HTTP's default port means HTTPS's default
+/// port; any other port is taken to serve HTTPS itself.
+fn upstream_port(tls: bool, port: u16) -> u16 {
+    if !tls && port == 80 { 443 } else { port }
+}
+
+/// HTTPS from the client is opened with a certificate from the proxy's CA; plain
+/// HTTP is taken as is. Either way the request goes on over verified HTTPS, so the
+/// secret only ever travels encrypted.
+async fn intercept(ca: Arc<Ca>, upstream: Arc<ClientConfig>, rule: Rule, mut stream: Stream, conn: Conn, client: Arc<Client>) {
+    let Conn { src, dst, host: name, port } = conn;
+    let mut first = [0u8; 1];
+    if !matches!(tokio::time::timeout(CONNECT_TIMEOUT, stream.read_exact(&mut first)).await, Ok(Ok(_))) {
+        return client.log("http", src, &dst, Some(&name), "deny", "sent nothing");
+    }
+    // Hand the byte read back in front of the rest of the stream.
+    let (rest, write) = tokio::io::split(stream);
+    let stream = tokio::io::join(std::io::Cursor::new(first.to_vec()).chain(rest), write);
+    // A TLS connection opens with a handshake record, type 0x16; HTTP opens with a method name.
+    let tls = first[0] == 0x16;
+    let port = upstream_port(tls, port);
+    let proto = if tls { "https" } else { "http" };
+
+    let header = (rule.header.clone(), rule.value.clone());
+    let (logger, host, log_dst) = (client.clone(), name.clone(), dst.clone());
+    let report: Report = Box::new(move |action, reason| logger.log(proto, src, &log_dst, Some(&host), action, reason));
+    if !tls {
+        return match upstream_tls(&client, upstream, &name, port).await {
+            Ok(up) => relay(stream, up, &name, port, header, report).await,
+            Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
+        };
+    }
+    let accepted = async {
+        let config = ca.server_config(&name).map_err(io::Error::other)?;
+        tokio_rustls::TlsAcceptor::from(config).accept(stream).await
+    };
+    let opened = match tokio::time::timeout(CONNECT_TIMEOUT, accepted).await {
+        Ok(Ok(opened)) => opened,
+        _ => return client.log(proto, src, &dst, Some(&name), "deny", "the client does not trust the proxy's CA"),
+    };
+    match upstream_tls(&client, upstream, &name, port).await {
+        Ok(up) => relay(opened, up, &name, port, header, report).await,
+        Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
     }
 }
 
@@ -157,7 +237,7 @@ pub type Report = Box<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Serves the client's HTTPS connection to `host`, relaying each request to the
 /// upstream connection with `header` set. `upstream` is already TLS to the real host.
-pub async fn relay<C, U>(client: C, upstream: U, host: &str, port: u16, header: (HeaderName, Value), report: Report)
+pub async fn relay<C, U>(client: C, upstream: U, host: &str, port: u16, header: (HeaderName, Arc<dyn Secret>), report: Report)
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -176,7 +256,7 @@ where
         let (sender, header, host, report) = (sender.clone(), header.clone(), host.clone(), report.clone());
         async move {
             let what = format!("{} {}", request.method(), request.uri().path());
-            match header.1.get() {
+            match header.1.value() {
                 Some(value) => {
                     request.headers_mut().insert(header.0, value);
                     report("insert", &what);
@@ -200,7 +280,6 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::policy::SecretSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn client_trusting(ca_pem: &str) -> Arc<ClientConfig> {
@@ -229,7 +308,8 @@ mod tests {
         let front = ca.server_config("api.example.com").unwrap();
         tokio::spawn(async move {
             let tls = tokio_rustls::TlsAcceptor::from(front).accept(proxy_front).await.unwrap();
-            let header = (HeaderName::from_static("authorization"), Value::Fixed(HeaderValue::from_static("Bearer real")));
+            let rule = Rule::fixed("api.example.com", "authorization", "Bearer real").unwrap();
+            let header = (rule.header, rule.value);
             relay(tls, proxy_back, "api.example.com", 443, header, Box::new(|_, _| {})).await;
         });
 
@@ -256,8 +336,8 @@ mod tests {
         assert!(connector.connect(server_name("api.example.com").unwrap(), client_io).await.is_err());
     }
 
-    fn rule(value: &str, secret: &str) -> Http {
-        Http {
+    fn rule(value: &str, secret: &str) -> RuleConfig {
+        RuleConfig {
             host: "api.example.com".into(),
             header: "Authorization".into(),
             value: value.into(),
@@ -268,17 +348,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rules_are_checked_at_startup() {
-        let (cert, key) = Ca::generate();
-        let ca = Arc::new(Ca::new(&cert, &key).unwrap());
-        let up = || upstream_config_with(RootCertStore::empty()).unwrap();
-        let ok = Inserter::new(&[rule("Bearer {secret}", "tok\\n")], ca.clone(), up()).unwrap();
-        let value = ok.headers[0].1.get().unwrap();
-        assert_eq!(value, "Bearer tok");
-        assert!(value.is_sensitive());
-        assert!(Inserter::new(&[rule("Bearer tok", "x")], ca.clone(), up()).is_err(), "value without {{secret}}");
-        assert!(Inserter::new(&[rule("{secret}", "a\\nX-Evil: 1")], ca.clone(), up()).is_err(), "a line break would start a header");
+        let ok = rule("Bearer {secret}", "tok\\n").rule().unwrap();
+        assert_eq!(ok.value.value().unwrap(), "Bearer tok");
+        assert!(rule("Bearer tok", "x").rule().is_err(), "value without {{secret}}");
+        assert!(rule("{secret}", "a\\nX-Evil: 1").rule().is_err(), "a line break would start a header");
         let mut bad = rule("{secret}", "x");
         bad.header = "Bad Header".into();
-        assert!(Inserter::new(&[bad], ca, up()).is_err());
+        assert!(bad.rule().is_err());
+    }
+
+    #[test]
+    fn plain_http_goes_on_to_the_matching_https_port() {
+        assert_eq!(upstream_port(false, 80), 443);
+        assert_eq!(upstream_port(false, 8443), 8443);
+        assert_eq!(upstream_port(false, 8080), 8080);
+        assert_eq!(upstream_port(true, 443), 443);
+        assert_eq!(upstream_port(true, 80), 80, "TLS keeps the port it came to");
     }
 }

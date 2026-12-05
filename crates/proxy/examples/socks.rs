@@ -7,7 +7,7 @@
 //!   curl -x socks5h://127.0.0.1:1080 http://example.com/
 
 use futures::{SinkExt, StreamExt};
-use kuroko::core::policy::Config;
+use kuroko::app::Config;
 use netstack_smoltcp::smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use netstack_smoltcp::smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use netstack_smoltcp::smoltcp::socket::{tcp, udp};
@@ -261,7 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = std::fs::read_to_string(&path)?.parse()?;
 
     let (router_side, client_side) = tokio::io::duplex(1 << 20);
-    tokio::spawn(kuroko::core::router::run(router_side, client, config.policy, None));
+    tokio::spawn(kuroko::core::router::run(router_side, kuroko::app::client(&config, &client)?));
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(drive(client_side, cmd_rx));
 

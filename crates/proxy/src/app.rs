@@ -1,0 +1,145 @@
+//! The composition root (ADR 0011): the config file's shape, and the one place that
+//! knows core and every feature, plugging the features into core's ports.
+
+use crate::core::insert::Rule;
+use crate::core::router::{Client, Plugins};
+use crate::core::serve::Setup;
+use crate::core::state::State;
+use crate::features::{apps, http, join, network, service, ssh};
+use serde::Deserialize;
+use std::io;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+/// The config file. Every client gets the same rules; rules per client are left
+/// until they are needed.
+#[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Where `kuroko serve` accepts clients. Defaults to 127.0.0.1:7000.
+    pub listen: Option<String>,
+    #[serde(default)]
+    pub log: service::logfile::Log,
+    /// For clients whose DNS never reaches the proxy: read host names from traffic.
+    #[serde(default)]
+    pub sniff: bool,
+    #[serde(default)]
+    pub network: network::rules::Config,
+    #[serde(default)]
+    pub http: Vec<http::RuleConfig>,
+    #[serde(default)]
+    pub ssh_agent: Vec<ssh::KeyConfig>,
+    #[serde(rename = "claude-code")]
+    pub claude_code: Option<apps::claude_code::Config>,
+    pub github: Option<apps::github::Config>,
+}
+
+impl std::str::FromStr for Config {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+}
+
+/// What every client gets, with every secret loaded: one that cannot be read
+/// stops the proxy here, at startup.
+pub struct Rules {
+    pub network: Arc<network::Network>,
+    pub plugins: Arc<Plugins>,
+    pub env: Vec<(String, String)>,
+}
+
+/// `ca` is needed only when there are rules that insert secrets.
+pub fn rules(config: &Config, ca: Option<Arc<http::Ca>>) -> io::Result<Rules> {
+    let mut found = Vec::new();
+    if let Some(app) = &config.claude_code {
+        found.push(apps::claude_code::app(app).map_err(io::Error::other)?);
+    }
+    if let Some(app) = &config.github {
+        found.push(apps::github::app(app).map_err(io::Error::other)?);
+    }
+    let mut inserted: Vec<Rule> = config.http.iter().map(http::RuleConfig::rule).collect::<Result<_, _>>().map_err(io::Error::other)?;
+    let mut env: Vec<(String, String)> = Vec::new();
+    for app in found {
+        inserted.extend(app.rules);
+        env.extend(app.env);
+    }
+    for (i, (name, value)) in env.iter().enumerate() {
+        kuroko_shared::env::check(name, value).map_err(io::Error::other)?;
+        if env[..i].iter().any(|(other, _)| other == name) {
+            return Err(io::Error::other(format!("{name} is set by two apps")));
+        }
+    }
+
+    let hosts: Vec<String> = inserted.iter().map(|rule| rule.host.clone()).collect();
+    let network = network::Network::new(config.network.clone(), config.sniff, &hosts).map_err(io::Error::other)?;
+    let mut plugins = Plugins::default();
+    plugins.endpoints.push(Arc::new(ssh::Agent::new(&config.ssh_agent).map_err(io::Error::other)?));
+    plugins.endpoints.push(Arc::new(ssh::Connect));
+    if !inserted.is_empty() {
+        let ca = ca.ok_or_else(|| io::Error::other("http rules need the proxy's CA"))?;
+        let upstream = http::upstream_config().map_err(io::Error::other)?;
+        plugins.interceptors.push(Arc::new(http::Inserter::new(inserted, ca, upstream)));
+    }
+    Ok(Rules { network, plugins: Arc::new(plugins), env })
+}
+
+/// The long-running proxy, under the config's rules.
+pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::Result<()> {
+    let me = state.proxy_identity()?;
+    let acceptor = TlsAcceptor::from(Arc::new(join::tls::server_config(&me).map_err(io::Error::other)?));
+    let (ca, ca_pem) = http::load_ca(&state)?;
+    let rules = rules(&config, Some(ca))?;
+    let network = rules.network;
+    let setup = Setup {
+        acceptor,
+        id: me.id,
+        ca_pem,
+        env: rules.env,
+        destinations: Box::new(move || network.for_client()),
+        plugins: rules.plugins,
+    };
+    crate::core::serve::serve(listener, state, setup).await
+}
+
+/// One client's router under the config's rules, without a CA: for running a client
+/// in the same process, as the examples do.
+pub fn client(config: &Config, name: &str) -> io::Result<Arc<Client>> {
+    let rules = rules(config, None)?;
+    Ok(Client::new(name.to_string(), rules.network.for_client(), rules.plugins))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_config_file_has_one_set_of_rules() {
+        assert!("typo = 1".parse::<Config>().is_err());
+        assert!("[client.a]\nsniff = true".parse::<Config>().is_err(), "rules are no longer per client");
+        for gone in ["dns.deny = [\"x\"]", "ssh = [\"x\"]", "[[allow_ip]]\ncidr = \"1.2.3.4\""] {
+            assert!(gone.parse::<Config>().is_err(), "{gone:?} is replaced by [network]");
+        }
+        let c: Config = "listen = \"127.0.0.1:1\"\nsniff = true\n[network]\ndeny = [\"x\"]".parse().unwrap();
+        assert_eq!(c.listen.as_deref(), Some("127.0.0.1:1"));
+        assert!(c.sniff && !c.network.deny.is_empty());
+        assert_eq!(c.log, service::logfile::Log { max_mb: 10, keep: 2 });
+        let c: Config = "[log]\nkeep = 0".parse().unwrap();
+        assert_eq!(c.log, service::logfile::Log { max_mb: 10, keep: 0 });
+        assert!("[log]\nsize = 1".parse::<Config>().is_err());
+        assert_eq!("[claude-code]".parse::<Config>().unwrap().claude_code, Some(Default::default()));
+        assert!("[claude-code]\nauth = \"x\"".parse::<Config>().is_err());
+    }
+
+    #[test]
+    fn insertion_rules_need_a_ca_and_apps_must_not_share_variables() {
+        let config: Config = "[[http]]\nhost = \"a.example\"\nheader = \"A\"\nvalue = \"{secret}\"\nsecret.command = [\"printf\", \"s\"]".parse().unwrap();
+        assert!(rules(&config, None).is_err());
+        let (cert, key) = http::Ca::generate();
+        let ca = Arc::new(http::Ca::new(&cert, &key).unwrap());
+        let made = rules(&config, Some(ca)).unwrap();
+        assert_eq!(made.plugins.interceptors.len(), 1);
+        assert_eq!(made.plugins.endpoints.len(), 2, "the ssh agent and named connections");
+    }
+}
