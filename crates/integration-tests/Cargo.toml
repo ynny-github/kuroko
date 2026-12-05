@@ -1,0 +1,13 @@
+[package]
+name = "kuroko-integration-tests"
+description = "Tests that run the proxy and a client together"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+kuroko.workspace = true
+kuroko-shared.workspace = true
+kuroko-tun.workspace = true
+tokio.workspace = true
+toml.workspace = true

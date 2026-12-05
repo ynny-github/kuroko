@@ -11,10 +11,10 @@ mise install
 mise exec -- cargo build --release
 ```
 
-実行ファイルは 2 つです。
+実行ファイルは 2 つで、それぞれ別のクレートです。両方が守る約束(鍵と id、TLS の方式、参加のときのメッセージ、環境変数の一覧の形式と検査、両方が参照する定数)だけを `crates/shared`(`kuroko-shared`)に置き、それぞれの側の振る舞いはその側のクレートに置きます。proxy と client は互いに依存せず、両方を使うテストは `crates/integration-tests` にあります。
 
-- `kuroko`: proxy。常駐して client を受け、判定し、secret を挿入する。一般ユーザーで動かす。
-- `kuroko-tun`: client の側で常駐し、TUN を作り、招待で proxy に参加して、パケットを運ぶ。セットアップに root が必要。設定も secret も持たない。
+- `kuroko`(`crates/proxy`): proxy。常駐して client を受け、判定し、secret を挿入する。一般ユーザーで動かす。
+- `kuroko-tun`(`crates/client`): client の側で常駐し、TUN を作り、招待で proxy に参加して、パケットを運ぶ。セットアップに root が必要。設定も secret も持たない。
 
 ### proxy を動かす
 
@@ -212,14 +212,14 @@ client の ssh には、proxy が ssh-agent として見えます(ADR 0009)。�
 mise exec -- cargo test
 ```
 
-単体テストのほかに、同じプロセスの中で proxy と client を立てて、参加の成功と拒否を本物の TLS で確かめるテスト(`tests/join.rs`)があります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
+単体テストのほかに、同じプロセスの中で proxy と client を立てて、参加の成功と拒否を本物の TLS で確かめるテスト(`crates/integration-tests/tests/join.rs`)があります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
 
 ## curl で試す
 
-`examples/socks.rs` は手で試すための道具です。SOCKS5 で受けた接続を IP パケットに変えて、参加の手順を通さずに直接 router に流します。
+`crates/proxy/examples/socks.rs` は手で試すための道具です。SOCKS5 で受けた接続を IP パケットに変えて、参加の手順を通さずに直接 router に流します。
 
 ```sh
-mise exec -- cargo run --example socks -- config.toml
+mise exec -- cargo run -p kuroko --example socks -- config.toml
 curl -x socks5h://127.0.0.1:1080 http://example.com/   # 名前を router に解決させる
 curl --socks5 127.0.0.1:1080 http://192.168.1.10:5432/ # IP を直接指定する
 ```

@@ -1181,6 +1181,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "kuroko-shared",
  "netstack-smoltcp",
  "rand 0.10.4",
  "rcgen",
@@ -1196,6 +1197,40 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
+]
+
+[[package]]
+name = "kuroko-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "kuroko",
+ "kuroko-shared",
+ "kuroko-tun",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "kuroko-shared"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "rcgen",
+ "rustls",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "kuroko-tun"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "kuroko-shared",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
  "tun",
 ]
 

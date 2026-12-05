@@ -139,7 +139,7 @@ mod tests {
     fn clients_get_the_dummy_and_the_logins_scopes() {
         let login = Login { current: Mutex::new(parse(STORED).unwrap()) };
         let env = login.env();
-        assert!(env.iter().all(|(name, value)| crate::env::check(name, value).is_ok()));
+        assert!(env.iter().all(|(name, value)| kuroko_shared::env::check(name, value).is_ok()));
         assert!(env.iter().all(|(_, value)| !value.contains("real")), "the token never goes to the client");
         assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), DUMMY.into())));
         assert!(env.contains(&("CLAUDE_CODE_OAUTH_SCOPES".into(), "user:inference user:profile".into())));

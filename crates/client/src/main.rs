@@ -10,7 +10,7 @@
 mod macos;
 
 use futures::{Sink, SinkExt, Stream, StreamExt};
-use kuroko::join::Invitation;
+use kuroko_shared::join::Invitation;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use tokio_util::bytes::Bytes;
@@ -37,7 +37,7 @@ fn parse_steer(args: &[&str]) -> Result<(Steer, bool), String> {
     match args {
         ["--user", name] => {
             // The name ends up in firewall rules and a launchd file: keep it to safe characters.
-            kuroko::state::check_name(name).map_err(|e| e.to_string())?;
+            kuroko_shared::check_name(name).map_err(|e| e.to_string())?;
             Ok((Steer::User(name.to_string()), false))
         }
         ["--all"] => Ok((Steer::All, false)),

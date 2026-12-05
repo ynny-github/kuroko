@@ -17,8 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use time::{Duration, OffsetDateTime};
 
-/// Clients look the CA up by this name when removing it.
-pub const CA_NAME: &str = "kuroko proxy CA";
+use kuroko_shared::CA_NAME;
 
 /// The proxy's certificate authority, which clients trust so the proxy can stand
 /// in for the hosts that have an `http` rule.

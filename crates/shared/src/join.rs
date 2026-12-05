@@ -1,16 +1,10 @@
-//! How a client joins the proxy: the invitation it is given, and the exchange
-//! that opens a connection before packets flow.
+//! What a client and the proxy say when a connection opens, before packets flow:
+//! the invitation, the frames, the client's hello and the proxy's reply.
 
-use crate::identity::Identity;
-use crate::tls;
 use std::fmt;
 use std::io;
 use std::str::FromStr;
-use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::client::TlsStream;
 
 /// The opening messages are short; anything longer is not a client of ours.
 pub const HELLO_LIMIT: usize = 256;
@@ -59,6 +53,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> io::Re
     Ok(data)
 }
 
+/// After a reply of `Ok`, the proxy sends its CA certificate (PEM) in a frame of at most this size,
+pub const CA_LIMIT: usize = 16 * 1024;
+/// then the client's environment list (`env::encode`) in one of at most this size.
+pub const ENV_LIMIT: usize = 16 * 1024;
+
+/// The client's first message.
+#[derive(Debug, PartialEq)]
 pub enum Hello<'a> {
     /// First connection: present the invitation's secret.
     Join(&'a str),
@@ -66,61 +67,46 @@ pub enum Hello<'a> {
     Resume,
 }
 
-#[derive(Debug)]
-pub enum JoinError {
-    /// The proxy answered and said no; trying again will not help.
-    Refused(String),
-    Io(io::Error),
-}
-
-impl From<io::Error> for JoinError {
-    fn from(e: io::Error) -> Self {
-        JoinError::Io(e)
-    }
-}
-
-impl fmt::Display for JoinError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl<'a> Hello<'a> {
+    pub fn encode(&self) -> String {
         match self {
-            JoinError::Refused(reason) => write!(f, "the proxy refused: {reason}"),
-            JoinError::Io(e) => write!(f, "{e}"),
+            Hello::Join(secret) => format!("join {secret}"),
+            Hello::Resume => "resume".to_string(),
+        }
+    }
+
+    pub fn parse(text: &'a str) -> Option<Self> {
+        match text.split_once(' ') {
+            Some(("join", secret)) => Some(Hello::Join(secret)),
+            None if text == "resume" => Some(Hello::Resume),
+            _ => None,
         }
     }
 }
 
-/// What the proxy tells a client it has let in.
-pub struct Joined {
-    /// The client name the proxy knows us by.
-    pub name: String,
-    /// The proxy's CA certificate (PEM), for hosts with `http` rules.
-    pub ca_pem: String,
-    /// Environment variables for the client's tools, already checked.
-    pub env: Vec<(String, String)>,
-    /// Why any others were dropped.
-    pub rejected_env: Vec<String>,
+/// The proxy's answer to a hello.
+#[derive(Debug, PartialEq)]
+pub enum Reply<'a> {
+    /// Let in, under this client name.
+    Ok(&'a str),
+    /// Not let in, and why.
+    Refused(&'a str),
 }
 
-/// Connects to the proxy whose key has `proxy_id`.
-pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> Result<(TlsStream<TcpStream>, Joined), JoinError> {
-    let config = tls::client_config(me, proxy_id).map_err(io::Error::other)?;
-    let tcp = TcpStream::connect(address).await?;
-    let mut stream = TlsConnector::from(Arc::new(config)).connect(tls::server_name(), tcp).await?;
-    let hello = match hello {
-        Hello::Join(secret) => format!("join {secret}"),
-        Hello::Resume => "resume".to_string(),
-    };
-    write_frame(&mut stream, hello.as_bytes()).await?;
-    let reply = String::from_utf8_lossy(&read_frame(&mut stream, HELLO_LIMIT).await?).into_owned();
-    match reply.split_once(' ') {
-        Some(("ok", name)) => {
-            let ca_pem = read_frame(&mut stream, 16 * 1024).await?;
-            let ca_pem = String::from_utf8(ca_pem).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CA is not text"))?;
-            let env = read_frame(&mut stream, 16 * 1024).await?;
-            let (env, rejected_env) = crate::env::decode(&String::from_utf8_lossy(&env));
-            Ok((stream, Joined { name: name.to_string(), ca_pem, env, rejected_env }))
+impl<'a> Reply<'a> {
+    pub fn encode(&self) -> String {
+        match self {
+            Reply::Ok(name) => format!("ok {name}"),
+            Reply::Refused(reason) => format!("error {reason}"),
         }
-        Some(("error", reason)) => Err(JoinError::Refused(reason.to_string())),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply from the proxy").into()),
+    }
+
+    pub fn parse(text: &'a str) -> Option<Self> {
+        match text.split_once(' ')? {
+            ("ok", name) => Some(Reply::Ok(name)),
+            ("error", reason) => Some(Reply::Refused(reason)),
+            _ => None,
+        }
     }
 }
 
@@ -139,6 +125,19 @@ mod tests {
         for bad in ["", "http://a/b#c", "kuroko://a/b", "kuroko://a#c", "kuroko:///b#c", "kuroko://a/#c", "kuroko://a/b#"] {
             assert!(bad.parse::<Invitation>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn hello_and_reply_round_trip() {
+        for hello in [Hello::Join("SECRET"), Hello::Resume] {
+            assert_eq!(Hello::parse(&hello.encode()), Some(hello));
+        }
+        assert_eq!(Hello::parse("resume now"), None);
+        assert_eq!(Hello::parse("hello"), None);
+        for reply in [Reply::Ok("agent"), Reply::Refused("the invitation is unknown, used or expired")] {
+            assert_eq!(Reply::parse(&reply.encode()), Some(reply));
+        }
+        assert_eq!(Reply::parse("ok"), None);
     }
 
     #[tokio::test]

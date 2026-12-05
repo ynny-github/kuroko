@@ -1,7 +1,8 @@
-//! The join exchange end to end, over real TLS on the loopback interface.
+//! The join exchange between the proxy and a client, over real TLS on the loopback interface.
 
-use kuroko::identity::Identity;
-use kuroko::join::{Hello, JoinError, Joined, connect};
+use kuroko_shared::identity::Identity;
+use kuroko_shared::join::Hello;
+use kuroko_tun::join::{JoinError, Joined, connect};
 use kuroko::policy::Config;
 use kuroko::serve::{CHECK_INTERVAL, serve};
 use kuroko::state::{State, unix_now};

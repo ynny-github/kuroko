@@ -1,7 +1,8 @@
 //! What the proxy keeps between runs, as plain files in one private folder:
 //! its key, outstanding invitations, and the clients that have joined.
 
-use crate::identity::Identity;
+use kuroko_shared::check_name;
+use kuroko_shared::identity::Identity;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -150,14 +151,6 @@ fn hash(secret: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(secret.as_bytes()))
 }
 
-/// Names become file names, so only a safe set of characters is allowed.
-pub fn check_name(name: &str) -> io::Result<()> {
-    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.chars().all(safe) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid client name: {name:?}")));
-    }
-    Ok(())
-}
 
 /// Written whole under a temporary name, then moved into place.
 fn write_private(path: &Path, contents: &str) -> io::Result<()> {
@@ -245,16 +238,6 @@ pub(crate) mod tests {
         assert!(!state.still_valid("a", "NEW", 1000), "seeing must not bring a revoked record back");
         assert_eq!(state.lookup("NEW", 1000), None);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn names_that_could_escape_the_folder_are_refused() {
-        for bad in ["", "../x", "a/b", ".hidden", "a b", &"x".repeat(65)] {
-            assert!(check_name(bad).is_err(), "{bad:?}");
-        }
-        for good in ["agent-mac", "vm_1", "host.local"] {
-            assert!(check_name(good).is_ok(), "{good:?}");
-        }
     }
 
     #[test]

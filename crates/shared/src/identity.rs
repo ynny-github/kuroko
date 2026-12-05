@@ -45,7 +45,7 @@ impl Identity {
 }
 
 /// SHA-256 of a DER SubjectPublicKeyInfo, as base32 in groups of four.
-pub fn id_of(spki: &[u8]) -> String {
+fn id_of(spki: &[u8]) -> String {
     let text = BASE32_NOPAD.encode(&Sha256::digest(spki));
     let groups: Vec<&str> = text.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect();
     groups.join("-")

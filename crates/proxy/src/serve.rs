@@ -1,8 +1,8 @@
 //! The long-running proxy: accepts clients that hold an invitation or have
 //! joined before, and routes each one's packets under that client's rules.
 
-use crate::identity::peer_id;
-use crate::join::{HELLO_LIMIT, read_frame, write_frame};
+use kuroko_shared::identity::peer_id;
+use kuroko_shared::join::{HELLO_LIMIT, Hello, Reply, read_frame, write_frame};
 use crate::policy::Config;
 use crate::http::Ca;
 use crate::router::{Shared, log_line, run_with};
@@ -38,6 +38,9 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     let me = state.proxy_identity()?;
     let acceptor = TlsAcceptor::from(Arc::new(tls::server_config(&me).map_err(io::Error::other)?));
     let (ca_cert, ca_key) = state.proxy_ca()?;
+    if ca_cert.len() > kuroko_shared::join::CA_LIMIT {
+        return Err(io::Error::other("the proxy's CA certificate is too long to hand to clients"));
+    }
     let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
     let mut hosts: Vec<String> = config.client.values().flat_map(|p| p.ssh_agent.iter().flat_map(|k| k.hosts.clone())).collect();
     hosts.sort();
@@ -46,7 +49,12 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     tokio::spawn(crate::sshagent::pin_host_keys(state.ssh_host_keys(), hosts));
     let mut clients = HashMap::new();
     for (name, policy) in config.client {
-        clients.insert(name.clone(), Shared::new(name, policy, Some(ca.clone()))?);
+        let shared = Shared::new(name.clone(), policy, Some(ca.clone()))?;
+        // Larger than the client reads, it would be cut off: refuse to start instead.
+        if kuroko_shared::env::encode(&shared.env).len() > kuroko_shared::join::ENV_LIMIT {
+            return Err(io::Error::other(format!("client {name}: the environment list is too long")));
+        }
+        clients.insert(name, shared);
     }
     eprintln!("kuroko: listening on {}, proxy id {}", listener.local_addr()?, me.id);
     let proxy = Arc::new(Proxy { state, ca_pem: ca_cert, acceptor, clients, active: Mutex::default(), next: AtomicU64::new(0) });
@@ -108,28 +116,28 @@ async fn admit(proxy: &Proxy, tcp: TcpStream) -> Result<(TlsStream<TcpStream>, S
     let hello = String::from_utf8_lossy(&hello).into_owned();
     let now = unix_now();
 
-    let decided = match hello.split_once(' ') {
-        Some(("join", secret)) => match proxy.state.redeem(secret, now) {
+    let decided = match Hello::parse(&hello) {
+        Some(Hello::Join(secret)) => match proxy.state.redeem(secret, now) {
             Some(name) if proxy.clients.contains_key(&name) => proxy.state.record(&name, &id, now).map(|_| name).map_err(|e| e.to_string()),
             Some(name) => Err(format!("no rules for client {name}")),
             None => Err("the invitation is unknown, used or expired".to_string()),
         },
-        None if hello == "resume" => match proxy.state.lookup(&id, now) {
+        Some(Hello::Resume) => match proxy.state.lookup(&id, now) {
             Some(name) if proxy.clients.contains_key(&name) => Ok(name),
             _ => Err("this key has not joined, or was revoked or expired".to_string()),
         },
-        _ => Err("unexpected opening message".to_string()),
+        None => Err("unexpected opening message".to_string()),
     };
     match decided {
         Ok(name) => {
-            write_frame(&mut stream, format!("ok {name}").as_bytes()).await.map_err(|e| e.to_string())?;
+            write_frame(&mut stream, Reply::Ok(&name).encode().as_bytes()).await.map_err(|e| e.to_string())?;
             write_frame(&mut stream, proxy.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
-            let env = crate::env::encode(&proxy.clients[&name].env);
+            let env = kuroko_shared::env::encode(&proxy.clients[&name].env);
             write_frame(&mut stream, env.as_bytes()).await.map_err(|e| e.to_string())?;
             Ok((stream, name, id))
         }
         Err(reason) => {
-            let _ = write_frame(&mut stream, format!("error {reason}").as_bytes()).await;
+            let _ = write_frame(&mut stream, Reply::Refused(&reason).encode().as_bytes()).await;
             Err(reason)
         }
     }

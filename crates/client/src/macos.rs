@@ -3,8 +3,9 @@
 
 use crate::{Steer, carry};
 use futures::StreamExt;
-use kuroko::identity::Identity;
-use kuroko::join::{Hello, Invitation, JoinError, Joined, connect};
+use kuroko_shared::identity::Identity;
+use kuroko_shared::join::{Hello, Invitation};
+use kuroko_tun::join::{JoinError, Joined, connect};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -300,7 +301,7 @@ fn trust_ca(pem: &str) -> Result<(), String> {
         ));
     }
     fs::rename(&pending, TRUSTED_CA).map_err(|e| format!("{TRUSTED_CA}: {e}"))?;
-    eprintln!("trusted the proxy's CA ({})", kuroko::http::CA_NAME);
+    eprintln!("trusted the proxy's CA ({})", kuroko_shared::CA_NAME);
     Ok(())
 }
 
@@ -310,7 +311,7 @@ fn untrust_ca() {
         let _ = run("/usr/bin/security", &["remove-trusted-cert", "-d", TRUSTED_CA]);
         let _ = fs::remove_file(TRUSTED_CA);
     }
-    let listed = run("/usr/bin/security", &["find-certificate", "-a", "-c", kuroko::http::CA_NAME, "-Z", SYSTEM_KEYCHAIN]);
+    let listed = run("/usr/bin/security", &["find-certificate", "-a", "-c", kuroko_shared::CA_NAME, "-Z", SYSTEM_KEYCHAIN]);
     for hash in listed.unwrap_or_default().lines().filter_map(|l| l.strip_prefix("SHA-1 hash: ")) {
         let _ = run("/usr/bin/security", &["delete-certificate", "-Z", hash.trim(), SYSTEM_KEYCHAIN]);
     }
@@ -335,7 +336,7 @@ fn serve_agent(steer: &Steer) -> Result<(), String> {
         while let Ok((mut conn, _)) = listener.accept().await {
             tokio::spawn(async move {
                 // Until joined nothing answers through the TUN: give up rather than hang ssh.
-                let connect = tokio::net::TcpStream::connect(kuroko::sshagent::ADDR);
+                let connect = tokio::net::TcpStream::connect(kuroko_shared::SSH_AGENT_ADDR);
                 if let Ok(Ok(mut proxy)) = tokio::time::timeout(Duration::from_secs(5), connect).await {
                     let _ = tokio::io::copy_bidirectional(&mut conn, &mut proxy).await;
                 }
@@ -368,8 +369,8 @@ fn apply_env(steer: &Steer, joined: &Joined) {
     let replace = |path: &str, text: &str| fs::write(format!("{path}.new"), text).and_then(|_| fs::rename(format!("{path}.new"), path));
     let written = fs::create_dir_all("/etc/kuroko")
         .and_then(|_| replace(CA_FILE, &joined.ca_pem))
-        .and_then(|_| replace(ENV_SH, &kuroko::env::posix_script(&vars, &removed, ENV_SH)))
-        .and_then(|_| replace(ENV_FISH, &kuroko::env::fish_script(&vars, &removed, ENV_FISH)))
+        .and_then(|_| replace(ENV_SH, &kuroko_tun::shell::posix_script(&vars, &removed, ENV_SH)))
+        .and_then(|_| replace(ENV_FISH, &kuroko_tun::shell::fish_script(&vars, &removed, ENV_FISH)))
         .and_then(|_| replace(ENV_STATE, &state.to_string()));
     if let Err(e) = written {
         return eprintln!("kuroko-tun: /etc/kuroko: {e}");
@@ -746,7 +747,7 @@ mod tests {
 
     #[test]
     fn the_agent_address_is_the_tun_peer() {
-        assert_eq!(kuroko::sshagent::ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
+        assert_eq!(kuroko_shared::SSH_AGENT_ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
     }
 
     #[test]

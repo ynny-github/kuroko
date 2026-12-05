@@ -1,6 +1,6 @@
 use crate::claude;
 use crate::dns;
-use crate::env;
+use kuroko_shared::env;
 use crate::fakeip::{self, FakeIpPool};
 use crate::http;
 use crate::policy::{Hidden, Http, Policy, SecretSource, normalize};
@@ -278,7 +278,7 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
     while let Some((stream, src, dst)) = listener.next().await {
         let shared = shared.clone();
         tokio::spawn(async move {
-            if dst == sshagent::ADDR {
+            if dst == kuroko_shared::SSH_AGENT_ADDR {
                 let report = |action: &str, reason: &str| shared.log("ssh-agent", src, dst, None, action, reason);
                 return sshagent::serve(stream, &shared.ssh_keys, &sshagent::known_hosts, report).await;
             }

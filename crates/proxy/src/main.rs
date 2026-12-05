@@ -1,6 +1,7 @@
-use kuroko::join::Invitation;
+use kuroko_shared::check_name;
+use kuroko_shared::join::Invitation;
 use kuroko::policy::Config;
-use kuroko::state::{INVITATION_TTL, State, check_name, unix_now};
+use kuroko::state::{INVITATION_TTL, State, unix_now};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;

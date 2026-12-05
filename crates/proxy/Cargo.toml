@@ -1,0 +1,27 @@
+[package]
+name = "kuroko"
+description = "The proxy: routes clients' traffic under their rules and inserts secrets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kuroko-shared.workspace = true
+data-encoding.workspace = true
+futures.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+netstack-smoltcp.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+russh.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simple-dns.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+toml.workspace = true

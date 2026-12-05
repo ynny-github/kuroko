@@ -7,14 +7,11 @@ use russh::keys::signature::{Signer, Verifier};
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::private::KeypairData;
 use russh::keys::{Algorithm, EcdsaCurve, HashAlg, PrivateKey, PublicKey, PublicKeyOrCertificate, decode_secret_key};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Where a client reaches its agent: the far end of its TUN, which only it can route to.
-pub const ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)), 6022);
 
 const FAILURE: u8 = 5;
 const SUCCESS: u8 = 6;

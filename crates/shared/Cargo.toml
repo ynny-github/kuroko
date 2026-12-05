@@ -1,0 +1,12 @@
+[package]
+name = "kuroko-shared"
+description = "What the proxy and its clients both speak: identities, TLS, joining, environment lists"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+data-encoding.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+sha2.workspace = true
+tokio.workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "kuroko-tun"
+description = "The client's carrier: steers a host's traffic into a TUN and on to the proxy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kuroko-shared.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+rustls.workspace = true
+tun.workspace = true

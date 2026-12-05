@@ -1,10 +1,9 @@
+//! The proxy. What it shares with clients is in kuroko-shared.
+
 pub mod claude;
 pub mod dns;
-pub mod env;
 pub mod fakeip;
 pub mod http;
-pub mod identity;
-pub mod join;
 pub mod logfile;
 pub mod policy;
 pub mod router;
