@@ -1,6 +1,6 @@
 use kuroko_shared::join::Invitation;
-use kuroko::policy::Config;
-use kuroko::state::{INVITATION_TTL, State, unix_now};
+use kuroko::core::policy::Config;
+use kuroko::core::state::{INVITATION_TTL, State, unix_now};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
@@ -32,15 +32,15 @@ async fn run() -> Result<(), String> {
         ["serve", config] | ["serve", config, "--log", _] => {
             // Before loading, so a broken config is reported in the log too.
             if let Some(log) = args.get(3) {
-                kuroko::logfile::redirect_stderr(Path::new(log)).map_err(|e| format!("{log}: {e}"))?;
+                kuroko::features::service::logfile::redirect_stderr(Path::new(log)).map_err(|e| format!("{log}: {e}"))?;
             }
             let (config, state) = load(config)?;
             if let Some(log) = args.get(3) {
-                tokio::spawn(kuroko::logfile::keep_rotating(log.into(), config.log.max_mb, config.log.keep));
+                tokio::spawn(kuroko::features::service::logfile::keep_rotating(log.into(), config.log.max_mb, config.log.keep));
             }
             let address = config.listen.clone().unwrap_or_else(|| DEFAULT_LISTEN.into());
             let listener = tokio::net::TcpListener::bind(&address).await.map_err(|e| format!("{address}: {e}"))?;
-            kuroko::serve::serve(listener, state, config).await.map_err(|e| e.to_string())
+            kuroko::core::serve::serve(listener, state, config).await.map_err(|e| e.to_string())
         }
         ["invite", config, name] | ["invite", config, name, _] => {
             let (config_parsed, state) = load(config)?;
@@ -67,9 +67,9 @@ async fn run() -> Result<(), String> {
         }
         ["install", config] => {
             load(config)?;
-            kuroko::service::install(Path::new(config))
+            kuroko::features::service::install::install(Path::new(config))
         }
-        ["uninstall"] => kuroko::service::uninstall(),
+        ["uninstall"] => kuroko::features::service::install::uninstall(),
         _ => Err(USAGE.into()),
     }
 }

@@ -1,5 +1,5 @@
-use crate::fakeip::FakeIpPool;
-use crate::policy::Policy;
+use crate::features::network::fakeip::FakeIpPool;
+use crate::core::policy::Policy;
 use simple_dns::rdata::{A, AAAA, RData};
 use simple_dns::{CLASS, Packet, PacketFlag, QCLASS, QTYPE, RCODE, ResourceRecord, TYPE};
 
@@ -44,7 +44,7 @@ pub fn answer(query: &[u8], policy: &Policy, pool: &mut FakeIpPool) -> Option<An
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fakeip::is_fake;
+    use crate::features::network::fakeip::is_fake;
     use simple_dns::{Name, Question};
     use std::net::{Ipv4Addr, Ipv6Addr};
 

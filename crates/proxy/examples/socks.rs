@@ -1,13 +1,13 @@
 //! Lets ordinary tools such as curl talk through the router, for trying it by hand.
 //! Not part of the router: it plays the client environment. A SOCKS5 listener turns
 //! each connection into IP packets with a small client-side TCP/IP stack and feeds
-//! them to `kuroko::router::run`, the same way a VM or TUN device would.
+//! them to `kuroko::core::router::run`, the same way a VM or TUN device would.
 //!
 //!   cargo run --example socks -- config.toml [client]
 //!   curl -x socks5h://127.0.0.1:1080 http://example.com/
 
 use futures::{SinkExt, StreamExt};
-use kuroko::policy::Config;
+use kuroko::core::policy::Config;
 use netstack_smoltcp::smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use netstack_smoltcp::smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use netstack_smoltcp::smoltcp::socket::{tcp, udp};
@@ -261,7 +261,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config: Config = std::fs::read_to_string(&path)?.parse()?;
 
     let (router_side, client_side) = tokio::io::duplex(1 << 20);
-    tokio::spawn(kuroko::router::run(router_side, client, config.policy, None));
+    tokio::spawn(kuroko::core::router::run(router_side, client, config.policy, None));
     let (cmd_tx, cmd_rx) = mpsc::channel(64);
     tokio::spawn(drive(client_side, cmd_rx));
 

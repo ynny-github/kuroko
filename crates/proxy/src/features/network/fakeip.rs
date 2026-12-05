@@ -1,4 +1,4 @@
-use crate::policy::normalize;
+use crate::core::policy::normalize;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

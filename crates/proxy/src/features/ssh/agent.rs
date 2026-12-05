@@ -2,7 +2,7 @@
 //! signs SSH logins with them. Where a key can log in is wherever it is
 //! registered; where the client's ssh can connect is the `ssh` list.
 
-use crate::policy::SshKey;
+use crate::core::policy::SshKey;
 use russh::keys::signature::Signer;
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::private::KeypairData;
@@ -158,7 +158,7 @@ fn take_string<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use crate::policy::SecretSource;
+    use crate::core::policy::SecretSource;
     use russh::keys::signature::Verifier;
 
     fn string(bytes: &[u8]) -> Vec<u8> {

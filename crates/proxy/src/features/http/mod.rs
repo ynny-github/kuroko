@@ -2,7 +2,7 @@
 //! secret) on each request, and re-sends the request to the real host over TLS
 //! that is verified against the proxy host's own trust store.
 
-use crate::policy::{Http, SecretSource};
+use crate::core::policy::{Http, SecretSource};
 use hyper::body::Incoming;
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::service::service_fn;
@@ -107,7 +107,7 @@ pub fn upstream_config_with(roots: RootCertStore) -> Result<Arc<ClientConfig>, S
 #[derive(Clone)]
 pub enum Value {
     Fixed(HeaderValue),
-    ClaudeCode(Arc<crate::claude::Login>),
+    ClaudeCode(Arc<crate::features::apps::claude_code::Login>),
 }
 
 impl Value {
@@ -137,7 +137,7 @@ impl Inserter {
                 return Err(fail("value must contain {secret}"));
             }
             if rule.secret == SecretSource::ClaudeCodeLogin {
-                headers.push((name, Value::ClaudeCode(crate::claude::login().map_err(|e| fail(&e))?)));
+                headers.push((name, Value::ClaudeCode(crate::features::apps::claude_code::login().map_err(|e| fail(&e))?)));
                 continue;
             }
             let secret = rule.secret.read().map_err(|e| fail(&e))?;
@@ -200,7 +200,7 @@ pub fn server_name(host: &str) -> Result<ServerName<'static>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::policy::SecretSource;
+    use crate::core::policy::SecretSource;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn client_trusting(ca_pem: &str) -> Arc<ClientConfig> {

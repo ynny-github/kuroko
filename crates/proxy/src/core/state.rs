@@ -56,7 +56,7 @@ impl State {
             (Ok(cert), Ok(key)) => Ok((cert, key)),
             (Err(e), _) | (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => {
-                let (cert_pem, key_pem) = crate::http::Ca::generate();
+                let (cert_pem, key_pem) = crate::features::http::Ca::generate();
                 write_private(&key, &key_pem)?;
                 write_private(&cert, &cert_pem)?;
                 Ok((cert_pem, key_pem))
@@ -241,7 +241,7 @@ pub(crate) mod tests {
         let first = state.proxy_ca().unwrap();
         assert!(first.0.starts_with("-----BEGIN CERTIFICATE-----"));
         assert_eq!(state.proxy_ca().unwrap(), first);
-        crate::http::Ca::new(&first.0, &first.1).unwrap();
+        crate::features::http::Ca::new(&first.0, &first.1).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

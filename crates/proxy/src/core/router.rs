@@ -1,13 +1,13 @@
-use crate::claude;
-use crate::dns;
+use crate::features::apps::claude_code;
+use crate::features::network::dns;
 use kuroko_shared::env;
 use kuroko_shared::join::{HELLO_LIMIT, read_frame, write_frame};
 use kuroko_shared::ssh;
-use crate::fakeip::{self, FakeIpPool};
-use crate::http;
-use crate::policy::{Hidden, Http, Policy, SecretSource, normalize};
-use crate::sniff::{self, Sniff};
-use crate::sshagent;
+use crate::features::network::fakeip::{self, FakeIpPool};
+use crate::features::http;
+use crate::core::policy::{Hidden, Http, Policy, SecretSource, normalize};
+use crate::features::network::sniff::{self, Sniff};
+use crate::features::ssh::agent;
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket, udp::UdpMsg};
 use serde_json::json;
@@ -151,7 +151,7 @@ pub(crate) struct Shared {
     policy: Policy,
     pool: Mutex<FakeIpPool>,
     /// The keys this client's ssh-agent signs with, loaded once at startup.
-    ssh_keys: Arc<Vec<sshagent::Key>>,
+    ssh_keys: Arc<Vec<agent::Key>>,
     /// Present when the policy has `http` rules.
     http: Option<Arc<http::Inserter>>,
     /// Environment variables for the client's tools, sent when it connects.
@@ -163,9 +163,9 @@ impl Shared {
     pub(crate) fn new(client: String, mut policy: Policy, ca: Option<Arc<http::Ca>>) -> io::Result<Arc<Self>> {
         let mut env = Vec::new();
         if policy.claude_code.is_some() {
-            let login = claude::login().map_err(io::Error::other)?;
+            let login = claude_code::login().map_err(io::Error::other)?;
             env.extend(login.env());
-            policy.http.extend(claude::HOSTS.map(|host| Http {
+            policy.http.extend(claude_code::HOSTS.map(|host| Http {
                 host: host.to_string(),
                 header: "Authorization".to_string(),
                 value: "Bearer {secret}".to_string(),
@@ -182,7 +182,7 @@ impl Shared {
                 return Err(io::Error::other(format!("{name} is set by two apps")));
             }
         }
-        let ssh_keys = Arc::new(sshagent::load(&policy.ssh_agent).map_err(io::Error::other)?);
+        let ssh_keys = Arc::new(agent::load(&policy.ssh_agent).map_err(io::Error::other)?);
         let http = match (policy.http.is_empty(), ca) {
             (true, _) => None,
             (false, None) => return Err(io::Error::other("http rules need the proxy's CA")),
@@ -292,7 +292,7 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
         tokio::spawn(async move {
             if dst == kuroko_shared::ssh::AGENT_ADDR {
                 let report = |action: &str, reason: &str| shared.log("ssh-agent", src, dst, None, action, reason);
-                return sshagent::serve(stream, &shared.ssh_keys, report).await;
+                return agent::serve(stream, &shared.ssh_keys, report).await;
             }
             if dst == kuroko_shared::ssh::CONNECT_ADDR {
                 return ssh_connect(shared, stream, src).await;
