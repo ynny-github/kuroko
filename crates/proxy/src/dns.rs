@@ -19,7 +19,7 @@ pub fn answer(query: &[u8], policy: &Policy, pool: &mut FakeIpPool) -> Option<An
     }
     let question = query.questions.first()?.clone();
     let name = question.qname.to_string();
-    let denied = policy.host_denied(&name);
+    let denied = !policy.name_reachable(&name);
 
     let mut reply = Packet::new_reply(query.id());
     reply.set_flags(PacketFlag::RECURSION_DESIRED | PacketFlag::RECURSION_AVAILABLE);
@@ -56,9 +56,8 @@ mod tests {
     }
 
     fn deny(names: &[&str]) -> Policy {
-        let mut policy = Policy::default();
-        policy.dns.deny = names.iter().map(|s| s.to_string()).collect();
-        policy
+        let names: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+        toml::from_str(&format!("[network]\ndeny = [{}]", names.join(", "))).unwrap()
     }
 
     #[test]

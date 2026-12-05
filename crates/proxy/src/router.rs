@@ -32,47 +32,51 @@ const SNIFF_LIMIT: usize = 16384;
 pub enum Target {
     /// Reached through a stand-in address; the router resolves the name itself.
     Host(String, u16),
-    /// A literal address that the policy lists in `allow_ip`.
+    /// A literal address that an allow range covers.
     Ip(IpAddr, u16),
 }
 
 /// Where a packet addressed to `dst` may go, or why it may not go anywhere.
-pub fn decide(dst: SocketAddr, policy: &Policy, pool: &FakeIpPool) -> Result<Target, &'static str> {
-    let ip = dst.ip();
+pub fn decide(dst: SocketAddr, policy: &Policy, pool: &FakeIpPool) -> Result<Target, String> {
+    let (ip, port) = (dst.ip(), dst.port());
     if fakeip::is_fake(ip) {
         let name = pool.name_of(ip).ok_or("address was not handed out by dns")?;
-        if policy.host_denied(name) {
-            return Err("host is on the deny list");
-        }
-        return Ok(Target::Host(name.to_string(), dst.port()));
+        return by_name(name, port, policy);
     }
-    if policy.ip_allowed(ip, dst.port()) {
-        return Ok(Target::Ip(ip, dst.port()));
+    by_ip(ip, port, policy)
+}
+
+fn by_name(name: &str, port: u16, policy: &Policy) -> Result<Target, String> {
+    let verdict = policy.decide_name(name, port);
+    match verdict.allowed {
+        true => Ok(Target::Host(normalize(name), port)),
+        false => Err(verdict.by),
     }
-    Err("literal ip is not in allow_ip")
+}
+
+fn by_ip(ip: IpAddr, port: u16, policy: &Policy) -> Result<Target, String> {
+    let verdict = policy.decide_ip(ip, port);
+    match verdict.allowed {
+        true => Ok(Target::Ip(ip, port)),
+        false => Err(verdict.by),
+    }
 }
 
 /// The same decision for a destination the client named itself (SOCKS, HTTP CONNECT)
 /// instead of reaching through a stand-in address.
-pub fn decide_named(host: &str, port: u16, policy: &Policy) -> Result<Target, &'static str> {
+pub fn decide_named(host: &str, port: u16, policy: &Policy) -> Result<Target, String> {
     // HTTP Host headers and URLs bracket IPv6 literals.
     if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
-        return match policy.ip_allowed(ip, port) {
-            true => Ok(Target::Ip(ip, port)),
-            false => Err("literal ip is not in allow_ip"),
-        };
+        return by_ip(ip, port, policy);
     }
     // Resolvers also read forms like "2130706433" or "0x7f.1" as addresses, which
     // would slip a literal IP past the check above as if it were a name.
     let last = host.trim_end_matches('.').rsplit('.').next().unwrap_or("");
     let numeric = last.bytes().all(|b| b.is_ascii_digit()) || last.to_ascii_lowercase().starts_with("0x");
     if last.is_empty() || numeric {
-        return Err("host is not a valid name");
+        return Err("host is not a valid name".into());
     }
-    if policy.host_denied(host) {
-        return Err("host is on the deny list");
-    }
-    Ok(Target::Host(normalize(host), port))
+    by_name(host, port, policy)
 }
 
 /// Addresses a public host name has no business resolving to. Without this check a
@@ -108,7 +112,7 @@ async fn resolve(target: &Target, policy: &Policy) -> io::Result<Vec<SocketAddr>
     };
     let (mut usable, mut refused) = (Vec::new(), false);
     for addr in tokio::net::lookup_host((name, port)).await? {
-        if !is_internal(addr.ip()) || policy.ip_allowed(addr.ip(), port) {
+        if !is_internal(addr.ip()) || policy.decide_ip(addr.ip(), port).allowed {
             usable.push(addr);
         } else {
             refused = true;
@@ -116,7 +120,7 @@ async fn resolve(target: &Target, policy: &Policy) -> io::Result<Vec<SocketAddr>
     }
     match (usable.is_empty(), refused) {
         (false, _) => Ok(usable),
-        (true, true) => Err(io::Error::other("name resolves to an internal address that is not in allow_ip")),
+        (true, true) => Err(io::Error::other("name resolves to an internal address that no allow range covers")),
         (true, false) => Err(io::Error::other("name has no address")),
     }
 }
@@ -197,7 +201,7 @@ impl Shared {
         Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_keys, http, env })
     }
 
-    fn decide(&self, dst: SocketAddr) -> Result<Target, &'static str> {
+    fn decide(&self, dst: SocketAddr) -> Result<Target, String> {
         decide(dst, &self.policy, &self.pool.lock().unwrap())
     }
 
@@ -297,7 +301,7 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
                 Ok(target) => forward(shared, stream, src, dst.to_string(), target).await,
                 Err(_) if shared.policy.sniff && is_bare_ip(dst) => by_bare_ip(shared, stream, src, dst).await,
                 // Dropping the stream closes it, so the client fails fast instead of timing out.
-                Err(reason) => shared.log("tcp", src, dst, None, "deny", reason),
+                Err(reason) => shared.log("tcp", src, dst, None, "deny", &reason),
             }
         });
     }
@@ -342,7 +346,7 @@ where
             let replayed = tokio::io::join(std::io::Cursor::new(seen).chain(rest), write);
             forward(shared, replayed, src, dst.to_string(), target).await
         }
-        Err(reason) => shared.log("tcp", src, dst, Some(&name), "deny", reason),
+        Err(reason) => shared.log("tcp", src, dst, Some(&name), "deny", &reason),
     }
 }
 
@@ -452,7 +456,7 @@ where
 }
 
 /// A client's ssh asking for a host by name (ADR 0009). SSH carries no host name
-/// of its own, so this is the only way it reaches a name in the `ssh` list.
+/// of its own, so this is how the network rules get a name to judge it by.
 async fn ssh_connect<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -462,8 +466,7 @@ where
     };
     let request = String::from_utf8_lossy(&request).into_owned();
     let decided = match sshconnect::parse_request(&request) {
-        None => Err("bad request"),
-        Some((host, port)) if !shared.policy.ssh_allowed(host, port) => Err("not in the ssh list"),
+        None => Err("bad request".to_string()),
         Some((host, port)) => decide_named(host, port, &shared.policy).map(|target| (format!("{host}:{port}"), target)),
     };
     match decided {
@@ -474,8 +477,8 @@ where
             }
         }
         Err(reason) => {
-            shared.log("ssh", src, kuroko_shared::SSH_CONNECT_ADDR, Some(&request), "deny", reason);
-            let _ = write_frame(&mut stream, sshconnect::answer(Err(reason)).as_bytes()).await;
+            shared.log("ssh", src, kuroko_shared::SSH_CONNECT_ADDR, Some(&request), "deny", &reason);
+            let _ = write_frame(&mut stream, sshconnect::answer(Err(&reason)).as_bytes()).await;
         }
     }
 }
@@ -512,7 +515,7 @@ async fn serve_udp(socket: UdpSocket, shared: Arc<Shared>) {
         let target = match shared.decide(dst) {
             Ok(target) => target,
             Err(reason) => {
-                shared.log("udp", src, dst, None, "deny", reason);
+                shared.log("udp", src, dst, None, "deny", &reason);
                 continue;
             }
         };
@@ -576,10 +579,10 @@ mod tests {
         toml::from_str(toml).unwrap()
     }
 
-    /// ssh's named request reaches a listed host and the bytes pass untouched,
-    /// even for a name that also has an http rule; an unlisted name is refused.
+    /// ssh's named request reaches an allowed host and the bytes pass untouched,
+    /// even for a name that also has an http rule; a name the rules deny is refused.
     #[tokio::test]
-    async fn ssh_connect_reaches_listed_names_only() {
+    async fn ssh_connect_reaches_allowed_names_only() {
         use tokio::io::AsyncWriteExt;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();
@@ -592,7 +595,7 @@ mod tests {
         let (cert, key) = http::Ca::generate();
         let ca = Arc::new(http::Ca::new(&cert, &key).unwrap());
         let toml = format!(
-            "ssh = [\"localhost:{port}\"]\n[[allow_ip]]\ncidr = \"127.0.0.1\"\n[[http]]\nhost = \"localhost\"\nheader = \"X\"\nvalue = \"{{secret}}\"\nsecret.command = [\"printf\", \"s\"]"
+            "[network]\ndefault = \"deny\"\nallow = [\"localhost:{port}\", \"127.0.0.1\"]\n[[http]]\nhost = \"localhost\"\nheader = \"X\"\nvalue = \"{{secret}}\"\nsecret.command = [\"printf\", \"s\"]"
         );
         let shared = Shared::new("c".into(), policy(&toml), Some(ca)).unwrap();
         let src: SocketAddr = "10.0.0.1:1".parse().unwrap();
@@ -652,14 +655,14 @@ mod tests {
     fn host_denied_after_it_was_resolved_is_still_denied() {
         let mut pool = FakeIpPool::default();
         let ip = pool.assign("evil.example");
-        let p = policy(r#"dns.deny = ["evil.example"]"#);
+        let p = policy("[network]\ndeny = [\"evil.example\"]");
         assert!(decide(SocketAddr::from((ip, 443)), &p, &pool).is_err());
     }
 
     #[test]
-    fn literal_ip_needs_allow_ip() {
+    fn literal_ip_needs_an_allow_range() {
         let pool = FakeIpPool::default();
-        let p = policy("[[allow_ip]]\ncidr = \"192.168.1.10\"\nport = 5432");
+        let p = policy("[network]\nallow = [\"192.168.1.10:5432\"]");
         assert_eq!(
             decide(sock("192.168.1.10:5432"), &p, &pool),
             Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432))
@@ -671,10 +674,10 @@ mod tests {
 
     #[test]
     fn named_destinations() {
-        let p = policy("dns.deny = [\"evil.example\"]\n[[allow_ip]]\ncidr = \"192.168.1.10\"\nport = 5432");
+        let p = policy("[network]\ndeny = [\"evil.example\"]\nallow = [\"192.168.1.10:5432\"]");
         assert_eq!(decide_named("Example.com.", 443, &p), Ok(Target::Host("example.com".into(), 443)));
         assert!(decide_named("evil.example", 443, &p).is_err());
-        // A literal address is held to allow_ip even when it arrives where a name is expected.
+        // A literal address needs an allow range even when it arrives where a name is expected.
         assert_eq!(decide_named("192.168.1.10", 5432, &p), Ok(Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432)));
         assert!(decide_named("192.168.1.10", 22, &p).is_err());
         assert!(decide_named("1.1.1.1", 443, &p).is_err());
@@ -685,16 +688,16 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_stand_in_maps_back_and_literals_need_allow_ip() {
+    fn ipv6_stand_in_maps_back_and_literals_need_an_allow_range() {
         let mut pool = FakeIpPool::default();
         let ip = pool.assign_v6("example.com");
         let got = decide(SocketAddr::from((ip, 443)), &Policy::default(), &pool);
         assert_eq!(got, Ok(Target::Host("example.com".into(), 443)));
 
-        let p = policy("[[allow_ip]]\ncidr = \"2001:db8::/32\"");
+        let p = policy("[network]\nallow = [\"2001:db8::/32\"]");
         assert_eq!(decide(sock("[2001:db8::1]:443"), &p, &pool), Ok(Target::Ip("2001:db8::1".parse().unwrap(), 443)));
         assert!(decide(sock("[2001:4860::1]:443"), &p, &pool).is_err());
-        assert!(decide(sock("[2001:db8::1]:443"), &policy("[[allow_ip]]\ncidr = \"0.0.0.0/0\""), &pool).is_err());
+        assert!(decide(sock("[2001:db8::1]:443"), &policy("[network]\nallow = [\"0.0.0.0/0\"]"), &pool).is_err());
         assert_eq!(decide_named("[2001:db8::1]", 443, &p), Ok(Target::Ip("2001:db8::1".parse().unwrap(), 443)));
     }
 
@@ -719,11 +722,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn name_resolving_to_loopback_needs_allow_ip() {
+    async fn name_resolving_to_loopback_needs_an_allow_range() {
         let target = Target::Host("localhost".into(), 8080);
         assert!(resolve(&target, &Policy::default()).await.is_err());
-        let p = policy("[[allow_ip]]\ncidr = \"127.0.0.1\"");
-        // localhost also resolves to ::1, which allow_ip does not list, so only 127.0.0.1 is kept.
+        let p = policy("[network]\nallow = [\"127.0.0.1\"]");
+        // localhost also resolves to ::1, which no range covers, so only 127.0.0.1 is kept.
         assert_eq!(resolve(&target, &p).await.unwrap(), vec![sock("127.0.0.1:8080")]);
     }
 

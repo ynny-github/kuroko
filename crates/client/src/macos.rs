@@ -72,6 +72,9 @@ pub fn rules(steer: &Steer, tun: Option<&str>, proxy: Option<SocketAddr>) -> Str
         rules += "pass out quick inet proto udp from any port 68 to any port 67\n";
         rules += "pass out quick inet from any to { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 }\n";
         rules += "pass out quick inet6 from any to ff00::/8\n";
+        // ping could carry data out past the proxy; pf cannot tell users apart for ICMP, so only --all stops it (ADR 0010).
+        rules += "block return out quick inet proto icmp icmp-type echoreq\n";
+        rules += "block return out quick inet6 proto icmp6 icmp6-type echoreq\n";
     }
     if let (Steer::All, Some(proxy)) = (steer, proxy) {
         // With --all the carrier's own connection to the proxy is steered traffic too.
@@ -723,6 +726,8 @@ mod tests {
         assert!(r.contains("224.0.0.0/4"), "multicast must not be steered");
         assert!(r.find("port 67").unwrap() < r.find("route-to").unwrap());
         assert!(!r.contains(" user "));
+        assert!(r.contains("block return out quick inet proto icmp icmp-type echoreq"));
+        assert!(!rules(&Steer::User("agent".into()), None, None).contains("icmp-type"), "--user cannot stop ICMP");
     }
 
     #[test]

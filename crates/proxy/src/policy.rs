@@ -59,19 +59,14 @@ fn log_keep() -> usize {
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
+    /// Where the client may reach (ADR 0010).
     #[serde(default)]
-    pub dns: Dns,
-    #[serde(default)]
-    pub allow_ip: Vec<AllowIp>,
+    pub network: Network,
     #[serde(default)]
     pub http: Vec<Http>,
     /// Keys the client may have the proxy sign SSH logins with (ADR 0009).
     #[serde(default)]
     pub ssh_agent: Vec<SshKey>,
-    /// Where the client's ssh may connect, by name: `host` or `host:port`, with
-    /// `*.` wildcards. Port 22 unless given (ADR 0009).
-    #[serde(default)]
-    pub ssh: Vec<String>,
     /// For clients whose DNS never reaches the router: take the host name from the
     /// first bytes of a connection (TLS, HTTP) instead of refusing a bare IP.
     #[serde(default)]
@@ -169,18 +164,111 @@ impl SecretSource {
     }
 }
 
+/// Where clients may reach: the most specific entry that covers a destination
+/// decides, `deny` winning a tie, and `default` decides for names no entry covers (ADR 0010).
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(deny_unknown_fields)]
-pub struct Dns {
+pub struct Network {
     #[serde(default)]
-    pub deny: Vec<String>,
+    pub default: Fallback,
+    #[serde(default)]
+    pub allow: Vec<Entry>,
+    #[serde(default)]
+    pub deny: Vec<Entry>,
 }
 
-#[derive(Deserialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct AllowIp {
-    pub cidr: Cidr,
-    pub port: Option<u16>,
+#[derive(Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Fallback {
+    #[default]
+    Allow,
+    Deny,
+}
+
+/// One entry: `name`, `*.name`, an address or range, each with an optional `:port`
+/// (`[range]:port` for IPv6).
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(try_from = "String")]
+pub struct Entry {
+    text: String,
+    pattern: Pattern,
+    port: Option<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Pattern {
+    Name(String),
+    Range(Cidr),
+}
+
+impl TryFrom<String> for Entry {
+    type Error = String;
+    fn try_from(text: String) -> Result<Self, String> {
+        let bad = || format!("invalid network entry: {text:?}");
+        let port = |p: &str| p.parse::<u16>().map_err(|_| bad());
+        let (pattern, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (range, after) = rest.split_once(']').ok_or_else(bad)?;
+            let port = match after {
+                "" => None,
+                _ => Some(port(after.strip_prefix(':').ok_or_else(bad)?)?),
+            };
+            (Pattern::Range(Cidr::try_from(range.to_string())?), port)
+        } else if let Ok(range) = Cidr::try_from(text.clone()) {
+            (Pattern::Range(range), None)
+        } else {
+            let (host, port) = match text.rsplit_once(':') {
+                Some((host, p)) => (host, Some(port(p)?)),
+                None => (text.as_str(), None),
+            };
+            match Cidr::try_from(host.to_string()) {
+                Ok(range) => (Pattern::Range(range), port),
+                Err(_) => {
+                    let name = normalize(host);
+                    let labels = name.strip_prefix("*.").unwrap_or(&name);
+                    let ok = !labels.is_empty() && labels.split('.').all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+                    if !ok {
+                        return Err(bad());
+                    }
+                    (Pattern::Name(name), port)
+                }
+            }
+        };
+        Ok(Entry { text, pattern, port })
+    }
+}
+
+impl Entry {
+    /// Higher is more specific: an exact name over a wildcard, more labels over
+    /// fewer, a narrower range over a wider one, and a port over none.
+    fn rank(&self) -> (u8, u32, bool) {
+        let (kind, size) = match &self.pattern {
+            Pattern::Name(name) => match name.strip_prefix("*.") {
+                Some(suffix) => (1, suffix.split('.').count() as u32),
+                None => (2, name.split('.').count() as u32),
+            },
+            Pattern::Range(range) => (0, range.len as u32),
+        };
+        (kind, size, self.port.is_some())
+    }
+
+    fn port_matches(&self, port: u16) -> bool {
+        self.port.is_none_or(|p| p == port)
+    }
+}
+
+/// What the network rules say about one destination, and which entry said it.
+#[derive(Debug, PartialEq)]
+pub struct Verdict {
+    pub allowed: bool,
+    pub by: String,
+}
+
+/// The most specific of the covering entries decides; on a tie, deny.
+fn judge<'a>(covering: impl Iterator<Item = (&'a Entry, bool)>, fallback: Verdict) -> Verdict {
+    covering
+        .max_by_key(|(entry, allow)| (entry.rank(), !allow))
+        .map(|(entry, allow)| Verdict { allowed: allow, by: format!("{} {:?}", if allow { "allow" } else { "deny" }, entry.text) })
+        .unwrap_or(fallback)
 }
 
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -235,30 +323,42 @@ fn matches(pattern: &str, name: &str) -> bool {
 }
 
 impl Policy {
-    pub fn host_denied(&self, name: &str) -> bool {
-        self.dns.deny.iter().any(|pattern| matches(pattern, name))
+    /// Every entry, with whether it allows, including the 443 that each host with
+    /// an `http` rule implicitly allows.
+    fn entries(&self) -> impl Iterator<Item = (Entry, bool)> + '_ {
+        let implicit = self.http.iter().filter_map(|rule| Entry::try_from(format!("{}:443", rule.host)).ok()).map(|e| (e, true));
+        let allow = self.network.allow.iter().map(|e| (e.clone(), true));
+        let deny = self.network.deny.iter().map(|e| (e.clone(), false));
+        allow.chain(deny).chain(implicit)
+    }
+
+    /// Whether a name may be reached on this port.
+    pub fn decide_name(&self, name: &str, port: u16) -> Verdict {
+        let entries: Vec<_> = self.entries().collect();
+        let covering = entries.iter().filter(|(e, _)| e.port_matches(port) && matches!(&e.pattern, Pattern::Name(p) if matches(p, name)));
+        let allowed = self.network.default == Fallback::Allow;
+        judge(covering.map(|(e, a)| (e, *a)), Verdict { allowed, by: format!("default {}", if allowed { "allow" } else { "deny" }) })
+    }
+
+    /// Whether a name may be reached on some port: DNS is asked before the port is known.
+    pub fn name_reachable(&self, name: &str) -> bool {
+        let ports = self.entries().filter_map(|(e, _)| e.port);
+        // 0 stands for every port no entry names.
+        std::iter::once(0).chain(ports).any(|port| self.decide_name(name, port).allowed)
+    }
+
+    /// Whether an address may be reached on this port. Only an allowing range lets
+    /// one through, whatever `default` says: otherwise a denied name could be
+    /// reached by its address.
+    pub fn decide_ip(&self, ip: IpAddr, port: u16) -> Verdict {
+        let entries: Vec<_> = self.entries().collect();
+        let covering = entries.iter().filter(|(e, _)| e.port_matches(port) && matches!(&e.pattern, Pattern::Range(r) if r.contains(ip)));
+        judge(covering.map(|(e, a)| (e, *a)), Verdict { allowed: false, by: "no allow range covers the address".into() })
     }
 
     /// Index into `http` of the first rule covering this host.
     pub fn http_rule(&self, name: &str) -> Option<usize> {
         self.http.iter().position(|rule| matches(&rule.host, name))
-    }
-
-    /// Whether the client's ssh may connect to this host and port.
-    pub fn ssh_allowed(&self, name: &str, port: u16) -> bool {
-        self.ssh.iter().any(|entry| {
-            let (pattern, allowed_port) = match entry.rsplit_once(':') {
-                Some((host, p)) => (host, p.parse().ok()),
-                None => (entry.as_str(), Some(22)),
-            };
-            allowed_port == Some(port) && matches(pattern, name)
-        })
-    }
-
-    pub fn ip_allowed(&self, ip: IpAddr, port: u16) -> bool {
-        self.allow_ip
-            .iter()
-            .any(|rule| rule.cidr.contains(ip) && rule.port.is_none_or(|p| p == port))
     }
 }
 
@@ -272,55 +372,87 @@ mod tests {
     }
 
     #[test]
-    fn deny_exact_and_wildcard() {
-        let p = policy(r#"dns.deny = ["Evil.example.com", "*.tracker.example"]"#);
-        assert!(p.host_denied("evil.example.com"));
-        assert!(p.host_denied("EVIL.example.com."));
-        assert!(!p.host_denied("example.com"));
-        assert!(!p.host_denied("notevil.example.com"));
-        assert!(p.host_denied("a.tracker.example"));
-        assert!(p.host_denied("a.b.tracker.example"));
-        assert!(!p.host_denied("tracker.example"));
-        assert!(!p.host_denied("mytracker.example"));
-    }
-
-    #[test]
-    fn empty_policy_denies_no_host_and_allows_no_ip() {
-        let p = Policy::default();
-        assert!(!p.host_denied("example.com"));
-        assert!(!p.ip_allowed(Ipv4Addr::new(1, 1, 1, 1).into(), 443));
-    }
-
-    #[test]
-    fn allow_ip_cidr_and_port() {
-        let p = policy(
-            r#"
-            [[allow_ip]]
-            cidr = "192.168.1.0/24"
-            port = 5432
-            [[allow_ip]]
-            cidr = "10.0.0.7"
-            "#,
-        );
-        assert!(p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10).into(), 5432));
-        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 1, 10).into(), 22));
-        assert!(!p.ip_allowed(Ipv4Addr::new(192, 168, 2, 10).into(), 5432));
-        assert!(p.ip_allowed(Ipv4Addr::new(10, 0, 0, 7).into(), 22));
-        assert!(!p.ip_allowed(Ipv4Addr::new(10, 0, 0, 8).into(), 22));
-    }
-
-    #[test]
-    fn ssh_agent_keys_and_ssh_destinations() {
-        let p = policy("ssh = [\"github.com\", \"*.example.com\", \"git.example.org:2222\"]\n[[ssh_agent]]\nkey.file = \"/keys/id_ed25519\"");
+    fn ssh_agent_keys() {
+        let p = policy("[[ssh_agent]]\nkey.file = \"/keys/id_ed25519\"");
         assert_eq!(p.ssh_agent[0].key, SecretSource::File("/keys/id_ed25519".into()));
-        assert!(p.ssh_allowed("GitHub.com", 22));
-        assert!(!p.ssh_allowed("github.com", 2222));
-        assert!(p.ssh_allowed("a.example.com", 22));
-        assert!(!p.ssh_allowed("example.com", 22), "a wildcard covers subdomains only");
-        assert!(p.ssh_allowed("git.example.org", 2222));
-        assert!(!p.ssh_allowed("git.example.org", 22));
-        assert!(!Policy::default().ssh_allowed("github.com", 22));
         assert!(toml::from_str::<Policy>("[[ssh_agent]]\nkey.file = \"/k\"\nhosts = [\"x\"]").is_err(), "hosts are gone");
+    }
+
+    fn network(rules: &str) -> Policy {
+        policy(&format!("[network]\n{rules}"))
+    }
+
+    #[test]
+    fn entries_parse_names_ranges_and_ports() {
+        for good in ["github.com", "*.github.com", "github.com:22", "10.0.0.0/8", "10.0.0.0/8:5432", "1.2.3.4:22", "2001:db8::/32", "[2001:db8::/32]:22", "::1"] {
+            assert!(Entry::try_from(good.to_string()).is_ok(), "{good:?}");
+        }
+        for bad in ["", "*.", "a..b", "a b", "github.com:x", "github.com:70000", "[2001:db8::/32]x", "*.*.a", "a*.b"] {
+            assert!(Entry::try_from(bad.to_string()).is_err(), "{bad:?}");
+        }
+        assert!(toml::from_str::<Policy>("[network]\ndefault = \"maybe\"").is_err());
+        for gone in ["dns.deny = [\"x\"]", "ssh = [\"x\"]", "[[allow_ip]]\ncidr = \"1.2.3.4\""] {
+            assert!(toml::from_str::<Policy>(gone).is_err(), "{gone:?} is replaced by [network]");
+        }
+    }
+
+    #[test]
+    fn the_most_specific_entry_decides_and_deny_wins_a_tie() {
+        let p = network("default = \"deny\"\nallow = [\"*.github.com\", \"api.example.com\"]\ndeny = [\"gist.github.com\", \"*.example.com\"]");
+        assert!(p.decide_name("api.github.com", 443).allowed);
+        assert!(!p.decide_name("gist.github.com", 443).allowed, "an exact name beats a wildcard");
+        assert!(p.decide_name("API.example.com.", 443).allowed, "and works the other way round");
+        assert!(!p.decide_name("www.example.com", 443).allowed);
+        assert!(!p.decide_name("github.com", 443).allowed, "a wildcard covers subdomains only");
+        assert_eq!(p.decide_name("unlisted.example.org", 443), Verdict { allowed: false, by: "default deny".into() });
+        assert_eq!(p.decide_name("gist.github.com", 443).by, "deny \"gist.github.com\"");
+
+        let p = network("allow = [\"*.a.example.com\"]\ndeny = [\"*.example.com\", \"x.example.com\"]");
+        assert!(p.decide_name("b.a.example.com", 443).allowed, "more labels beat fewer");
+        assert!(!p.decide_name("b.example.com", 443).allowed);
+        assert!(p.decide_name("example.org", 443).allowed, "default allow");
+
+        let p = network("allow = [\"x.example.com\"]\ndeny = [\"x.example.com\"]");
+        assert!(!p.decide_name("x.example.com", 443).allowed, "deny wins a tie");
+    }
+
+    #[test]
+    fn ports_narrow_an_entry_and_count_as_more_specific() {
+        let p = network("default = \"deny\"\nallow = [\"github.com:22\", \"example.com\"]\ndeny = [\"example.com:25\"]");
+        assert!(p.decide_name("github.com", 22).allowed);
+        assert!(!p.decide_name("github.com", 443).allowed);
+        assert!(p.decide_name("example.com", 8080).allowed, "no port means every port");
+        assert!(!p.decide_name("example.com", 25).allowed, "a port beats none");
+    }
+
+    #[test]
+    fn dns_answers_a_name_that_some_port_allows() {
+        let p = network("default = \"deny\"\nallow = [\"github.com:22\"]\ndeny = [\"*.tracker.example\"]");
+        assert!(p.name_reachable("github.com"), "allowed on 22 only, still answered");
+        assert!(!p.name_reachable("example.com"));
+        let p = network("deny = [\"*.tracker.example\"]");
+        assert!(!p.name_reachable("a.tracker.example"));
+        assert!(p.name_reachable("example.com"));
+    }
+
+    #[test]
+    fn addresses_need_an_allow_range_whatever_the_default() {
+        let p = network("allow = [\"192.168.1.0/24:5432\", \"10.0.0.7\"]\ndeny = [\"192.168.1.66\"]");
+        assert!(p.decide_ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432).allowed);
+        assert!(!p.decide_ip(Ipv4Addr::new(192, 168, 1, 10).into(), 22).allowed);
+        assert!(!p.decide_ip(Ipv4Addr::new(192, 168, 1, 66).into(), 5432).allowed, "a narrower range beats a wider one");
+        assert!(p.decide_ip(Ipv4Addr::new(10, 0, 0, 7).into(), 22).allowed);
+        assert!(!p.decide_ip(Ipv4Addr::new(1, 1, 1, 1).into(), 443).allowed, "default allow is for names only");
+        assert_eq!(p.decide_name("10.0.0.7", 22).by, "default allow", "a range never covers a name");
+    }
+
+    #[test]
+    fn hosts_with_http_rules_are_allowed_on_443() {
+        let p = policy("[network]\ndefault = \"deny\"\n[[http]]\nhost = \"api.example.com\"\nheader = \"A\"\nvalue = \"{secret}\"\nsecret.file = \"/k\"");
+        assert!(p.decide_name("api.example.com", 443).allowed);
+        assert!(!p.decide_name("api.example.com", 80).allowed);
+        let p = policy("[network]\ndeny = [\"api.example.com\"]\n[[http]]\nhost = \"api.example.com\"\nheader = \"A\"\nvalue = \"{secret}\"\nsecret.file = \"/k\"");
+        assert!(!p.decide_name("api.example.com", 80).allowed, "an exact deny stops it");
     }
 
     #[test]
@@ -391,9 +523,9 @@ mod tests {
     fn config_rejects_unknown_keys() {
         assert!("typo = 1".parse::<Config>().is_err());
         assert!("[client.a]\nsniff = true".parse::<Config>().is_err(), "rules are no longer per client");
-        let c: Config = "listen = \"127.0.0.1:1\"\nsniff = true\n[dns]\ndeny = [\"x\"]".parse().unwrap();
+        let c: Config = "listen = \"127.0.0.1:1\"\nsniff = true\n[network]\ndeny = [\"x\"]".parse().unwrap();
         assert_eq!(c.listen.as_deref(), Some("127.0.0.1:1"));
-        assert!(c.policy.sniff && c.policy.host_denied("x"));
+        assert!(c.policy.sniff && !c.policy.decide_name("x", 443).allowed);
         assert_eq!(c.log, Log { max_mb: 10, keep: 2 });
         let c: Config = "[log]\nkeep = 0".parse().unwrap();
         assert_eq!(c.log, Log { max_mb: 10, keep: 0 });
