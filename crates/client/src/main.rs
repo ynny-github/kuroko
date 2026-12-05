@@ -38,7 +38,7 @@ fn parse_steer(args: &[&str]) -> Result<(Steer, bool), String> {
     match args {
         ["--user", name] => {
             // The name ends up in firewall rules and a launchd file: keep it to safe characters.
-            kuroko_shared::check_name(name).map_err(|e| e.to_string())?;
+            kuroko_shared::join::check_name(name).map_err(|e| e.to_string())?;
             Ok((Steer::User(name.to_string()), false))
         }
         ["--all"] => Ok((Steer::All, false)),

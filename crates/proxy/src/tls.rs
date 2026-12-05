@@ -1,7 +1,7 @@
 //! The proxy's side of TLS with clients: it accepts any key and decides afterwards,
 //! by id, who the client is.
 
-use kuroko_shared::identity::{Identity, peer_id};
+use kuroko_shared::join::identity::{Identity, peer_id};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
@@ -40,10 +40,10 @@ impl ClientCertVerifier for AnyClientKey {
 }
 
 pub fn server_config(me: &Identity) -> Result<ServerConfig, Error> {
-    let provider = kuroko_shared::tls::provider();
+    let provider = kuroko_shared::join::tls::provider();
     let verifier = AnyClientKey { algorithms: provider.signature_verification_algorithms };
     ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(kuroko_shared::tls::VERSIONS)?
+        .with_protocol_versions(kuroko_shared::join::tls::VERSIONS)?
         .with_client_cert_verifier(Arc::new(verifier))
         .with_single_cert(vec![me.cert.clone()], me.key())
 }

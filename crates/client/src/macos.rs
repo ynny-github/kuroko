@@ -3,7 +3,7 @@
 
 use crate::{Steer, carry};
 use futures::StreamExt;
-use kuroko_shared::identity::Identity;
+use kuroko_shared::join::identity::Identity;
 use kuroko_shared::join::{Hello, Invitation};
 use kuroko_tun::join::{JoinError, Joined, connect};
 use std::fs;
@@ -307,7 +307,7 @@ fn trust_ca(pem: &str) -> Result<(), String> {
         ));
     }
     fs::rename(&pending, TRUSTED_CA).map_err(|e| format!("{TRUSTED_CA}: {e}"))?;
-    eprintln!("trusted the proxy's CA ({})", kuroko_shared::CA_NAME);
+    eprintln!("trusted the proxy's CA ({})", kuroko_shared::http::CA_NAME);
     Ok(())
 }
 
@@ -317,7 +317,7 @@ fn untrust_ca() {
         let _ = run("/usr/bin/security", &["remove-trusted-cert", "-d", TRUSTED_CA]);
         let _ = fs::remove_file(TRUSTED_CA);
     }
-    let listed = run("/usr/bin/security", &["find-certificate", "-a", "-c", kuroko_shared::CA_NAME, "-Z", SYSTEM_KEYCHAIN]);
+    let listed = run("/usr/bin/security", &["find-certificate", "-a", "-c", kuroko_shared::http::CA_NAME, "-Z", SYSTEM_KEYCHAIN]);
     for hash in listed.unwrap_or_default().lines().filter_map(|l| l.strip_prefix("SHA-1 hash: ")) {
         let _ = run("/usr/bin/security", &["delete-certificate", "-Z", hash.trim(), SYSTEM_KEYCHAIN]);
     }
@@ -352,7 +352,7 @@ fn serve_agent(steer: &Steer) -> Result<(), String> {
         while let Ok((mut conn, _)) = listener.accept().await {
             tokio::spawn(async move {
                 // Until joined nothing answers through the TUN: give up rather than hang ssh.
-                let connect = tokio::net::TcpStream::connect(kuroko_shared::SSH_AGENT_ADDR);
+                let connect = tokio::net::TcpStream::connect(kuroko_shared::ssh::AGENT_ADDR);
                 if let Ok(Ok(mut proxy)) = tokio::time::timeout(Duration::from_secs(5), connect).await {
                     let _ = tokio::io::copy_bidirectional(&mut conn, &mut proxy).await;
                 }
@@ -771,8 +771,8 @@ mod tests {
 
     #[test]
     fn the_agent_address_is_the_tun_peer() {
-        assert_eq!(kuroko_shared::SSH_AGENT_ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
-        assert_eq!(kuroko_shared::SSH_CONNECT_ADDR.ip().to_string(), PEER, "so must its ssh connections");
+        assert_eq!(kuroko_shared::ssh::AGENT_ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
+        assert_eq!(kuroko_shared::ssh::CONNECT_ADDR.ip().to_string(), PEER, "so must its ssh connections");
     }
 
     #[test]

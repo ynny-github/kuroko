@@ -1,6 +1,9 @@
 //! What a client and the proxy say when a connection opens, before packets flow:
 //! the invitation, the frames, the client's hello and the proxy's reply.
 
+pub mod identity;
+pub mod tls;
+
 use std::fmt;
 use std::io;
 use std::str::FromStr;
@@ -110,9 +113,27 @@ impl<'a> Reply<'a> {
     }
 }
 
+/// Names become file names, so only a safe set of characters is allowed.
+pub fn check_name(name: &str) -> io::Result<()> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    if name.is_empty() || name.len() > 64 || name.starts_with('.') || !name.chars().all(safe) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid client name: {name:?}")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn names_that_could_escape_the_folder_are_refused() {
+        for bad in ["", "../x", "a/b", ".hidden", "a b", &"x".repeat(65)] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+        for good in ["agent-mac", "vm_1", "host.local"] {
+            assert!(check_name(good).is_ok(), "{good:?}");
+        }
+    }
 
     #[test]
     fn invitation_round_trip_and_rejects() {

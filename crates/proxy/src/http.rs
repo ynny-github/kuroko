@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use time::{Duration, OffsetDateTime};
 
-use kuroko_shared::CA_NAME;
+use kuroko_shared::http::CA_NAME;
 
 /// The proxy's certificate authority, which clients trust so the proxy can stand
 /// in for the hosts that have an `http` rule.

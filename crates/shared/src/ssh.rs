@@ -1,5 +1,14 @@
-//! How a client's ssh asks the proxy for a connection by name (ADR 0009): one
-//! frame naming the host and port, one frame answering, then the bytes of SSH.
+//! What a client's ssh and the proxy agree on (ADR 0009): where the agent and the
+//! named connection are reached, and the frames that ask for a connection by name.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+/// Where a client reaches the proxy's ssh-agent: the far end of its TUN, which only it can route to.
+pub const AGENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)), 6022);
+
+/// Where a client's ssh asks the proxy to connect it to a host by name: one frame
+/// naming the host and port, one frame answering, then the bytes of SSH.
+pub const CONNECT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)), 6023);
 
 /// The request: `<host> <port>`.
 pub fn request(host: &str, port: u16) -> String {

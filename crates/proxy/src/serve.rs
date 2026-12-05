@@ -1,7 +1,7 @@
 //! The long-running proxy: accepts clients that hold an invitation or have
 //! joined before, and routes each one's packets under that client's rules.
 
-use kuroko_shared::identity::peer_id;
+use kuroko_shared::join::identity::peer_id;
 use kuroko_shared::join::{HELLO_LIMIT, Hello, Reply, read_frame, write_frame};
 use crate::policy::Config;
 use crate::http::Ca;

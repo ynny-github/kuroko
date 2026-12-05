@@ -1,6 +1,6 @@
 //! The client's side of TLS with the proxy: it accepts only the proxy whose id it was given.
 
-use kuroko_shared::identity::{Identity, normalize, peer_id};
+use kuroko_shared::join::identity::{Identity, normalize, peer_id};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -48,10 +48,10 @@ impl ServerCertVerifier for PinnedProxy {
 }
 
 pub fn client_config(me: &Identity, proxy_id: &str) -> Result<ClientConfig, Error> {
-    let provider = kuroko_shared::tls::provider();
+    let provider = kuroko_shared::join::tls::provider();
     let verifier = PinnedProxy { id: normalize(proxy_id), algorithms: provider.signature_verification_algorithms };
     ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(kuroko_shared::tls::VERSIONS)?
+        .with_protocol_versions(kuroko_shared::join::tls::VERSIONS)?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_client_auth_cert(vec![me.cert.clone()], me.key())

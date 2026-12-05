@@ -1,8 +1,8 @@
 //! What the proxy keeps between runs, as plain files in one private folder:
 //! its key, outstanding invitations, and the clients that have joined.
 
-use kuroko_shared::check_name;
-use kuroko_shared::identity::Identity;
+use kuroko_shared::join::check_name;
+use kuroko_shared::join::identity::Identity;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use sha2::{Digest, Sha256};
 use std::fs;
