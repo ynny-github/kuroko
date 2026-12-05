@@ -2,7 +2,7 @@
 
 ツールに secret の代わりのダミーや CA の場所を教える環境変数は、proxy が規則と一緒に app ごとに決め、client が接続するたびに送る。`kuroko-tun` は受け取った一覧で client のユーザーの環境を置き換えるので、proxy の設定を変えて再起動すれば、client は再接続したときに追従する。利用者が client で別の手順を踏むことはない。
 
-app は kuroko のコードで書き、app ごとに専用の設定を持つ(最初は `claude-code` だけ)。proxy の中で展開し、client に送るのは環境変数の一覧と CA の読ませ方だけなので、client は app を知らない。利用者が app を足す仕組みは、まだ作らない。
+app は kuroko のコードで書き、app ごとに専用の設定を持つ(最初は `claude-code` だけ)。proxy の中で展開し、client に送るのは環境変数の一覧だけなので、client は app を知らない。利用者が app を足す仕組みは、まだ作らない。
 
 ## 守りの境界
 
@@ -24,7 +24,7 @@ client に届くのはダミーだけで、更新用トークンと `/login` の
 
 ## Considered Options
 
-- **任意の環境変数を、名前を決めずに配る**: 手軽だが、ツールごとに何をどう設定すればよいかを利用者が毎回調べることになる。app にまとめれば、宛先、ヘッダー、ダミーの形、CA の読ませ方を一度書けば済む。
+- **任意の環境変数を、名前を決めずに配る**: 手軽だが、ツールごとに何をどう設定すればよいかを利用者が毎回調べることになる。app にまとめれば、宛先、ヘッダー、ダミーの形を一度書けば済む。
 - **client に許可する名前の一覧を持たせる**: 新しいツールに対応するたびに client を更新することになり、proxy への追従と合わない。
 - **名前や値の形(`*_API_KEY` など)で絞る**: `AWS_REGION` のようにキーと一緒に変えたい名前や、URL の値を弾いてしまう。乗っ取られた proxy への守りにもならない。
 - **`claude setup-token` のトークンだけを使う**: client が推論だけの権限とみなすので、コネクターなどが使えない。
@@ -36,6 +36,6 @@ client に届くのはダミーだけで、更新用トークンと `/login` の
 
 - 環境変数は、変更の後に起動したプロセスにしか届かない。動いているエージェントは起動し直す必要がある。
 - `kuroko-tun` は `/etc/zshenv` に、client のユーザーの環境変数のファイルを読む行を足し、GUI のアプリには `launchctl setenv` で渡す。zsh 以外のシェルには届かない。`uninstall` でどちらも戻す。
-- CA の変数には、足す型(`NODE_EXTRA_CA_CERTS`)と置き換える型(`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`)がある。置き換える型には、OS の信頼する証明書に proxy の CA を足した束を `kuroko-tun` が作って渡す必要がある。これで ADR 0007 の、システムのキーチェーンを見ないツールが CA を信頼しない問題の一部が、ツールごとの設定なしで解ける。
+- CA の変数は app によらず、`kuroko-tun` が自分で `NODE_EXTRA_CA_CERTS` だけを足す。指す先は、接続のたびに書き出す proxy の CA のファイルなので、キーチェーンへの登録(画面での承認)がなくても Node.js 系のツールは CA を信頼する。これで ADR 0007 の、システムのキーチェーンを見ないツールが CA を信頼しない問題の一部が、ツールごとの設定なしで解ける。証明書の束を置き換える型の変数(`SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`)は、OS の信頼する証明書に proxy の CA を足した束を作る必要があるので、まだ扱わない。
 - `CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` は Claude Code の文書にない変数であり、Claude Code の更新で使えなくなることがある。`claude-code` の app は、そのときに直す前提で持つ。
 - Claude Code 2.1.287 は、トークンを使う処理の直前に、期限の 5 分前を過ぎていれば更新する。決まった時刻に更新する処理は見当たらない。そのため proxy のユーザーで Claude Code を使わない間は、アクセストークンの期限が切れる。そこで proxy は、保存先の期限が 5 分前を過ぎていたら、proxy のユーザーで `claude mcp list` を実行して Claude Code に更新させる。推論を使わずに、トークンを使う処理を通るからである(`claude auth status` では更新されないことを確かめた)。更新の手順、ロック、保存先への書き戻しは Claude Code に任せ、proxy では作らない。アクセストークンの期限は 8 時間である。
