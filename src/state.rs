@@ -49,6 +49,11 @@ impl State {
 
     /// The CA clients trust for hosts with `http` rules, as (certificate PEM, key PEM).
     /// Kept across runs: clients trust this exact certificate.
+    /// Host keys the proxy learned for its ssh-agent, in known_hosts form (ADR 0009).
+    pub fn ssh_host_keys(&self) -> PathBuf {
+        self.dir.join("ssh_host_keys")
+    }
+
     pub fn proxy_ca(&self) -> io::Result<(String, String)> {
         let (cert, key) = (self.dir.join("ca.pem"), self.dir.join("ca.key"));
         match (fs::read_to_string(&cert), fs::read_to_string(&key)) {

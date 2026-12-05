@@ -11,6 +11,6 @@ pub mod router;
 pub mod serve;
 pub mod service;
 pub mod sniff;
-pub mod ssh;
+pub mod sshagent;
 pub mod state;
 pub mod tls;

@@ -47,16 +47,14 @@ pub struct Policy {
     #[serde(default)]
     pub allow_ip: Vec<AllowIp>,
     #[serde(default)]
-    pub ssh: Vec<Ssh>,
-    #[serde(default)]
     pub http: Vec<Http>,
+    /// Keys the client may have the proxy sign with, for SSH logins to their hosts only (ADR 0009).
+    #[serde(default)]
+    pub ssh_agent: Vec<SshKey>,
     /// For clients whose DNS never reaches the router: take the host name from the
     /// first bytes of a connection (TLS, HTTP) instead of refusing a bare IP.
     #[serde(default)]
     pub sniff: bool,
-    /// The key shown to clients on SSH connections the router terminates.
-    /// Unset means a fresh one per run.
-    pub ssh_host_key: Option<KeySource>,
     /// Claude Code uses the subscription login of the user running the proxy (ADR 0008).
     #[serde(rename = "claude-code")]
     pub claude_code: Option<ClaudeCode>,
@@ -82,33 +80,13 @@ fn gh_token() -> SecretSource {
 #[serde(deny_unknown_fields)]
 pub struct ClaudeCode {}
 
-/// A destination whose SSH logins the router performs itself with its ssh-agent.
+/// A private key the proxy signs with for the client, and the hosts it may log in to.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
-pub struct Ssh {
-    pub host: String,
-    #[serde(default = "ssh_port")]
-    pub port: u16,
-    #[serde(default)]
-    pub key: KeySource,
-    /// Addresses that mean this host when a client connects by bare IP. SSH carries
-    /// no host name to read, so this is how such a connection is recognised.
-    /// Empty means whatever `host` resolves to at that moment.
-    #[serde(default)]
-    pub ip: Vec<Cidr>,
-}
-
-/// Where the router gets the private key it logs in with.
-#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(rename_all = "lowercase", deny_unknown_fields)]
-pub enum KeySource {
-    /// Ask the ssh-agent at `SSH_AUTH_SOCK` to sign; the key never enters the router.
-    #[default]
-    Agent,
-    /// Run this command once at startup and read the key from its output.
-    Command(Vec<String>),
-    /// Read the key from this file once at startup.
-    File(std::path::PathBuf),
+pub struct SshKey {
+    pub key: SecretSource,
+    /// Names as they appear in the proxy user's known_hosts, whose host keys a session must show.
+    pub hosts: Vec<String>,
 }
 
 /// A destination whose HTTPS requests get a header carrying a secret.
@@ -169,10 +147,6 @@ impl SecretSource {
         };
         Ok(text.trim_end_matches(['\r', '\n']).to_string())
     }
-}
-
-fn ssh_port() -> u16 {
-    22
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -250,11 +224,6 @@ impl Policy {
         self.http.iter().position(|rule| matches(&rule.host, name))
     }
 
-    /// Index into `ssh` of the first rule covering this destination.
-    pub fn ssh_rule(&self, name: &str, port: u16) -> Option<usize> {
-        self.ssh.iter().position(|rule| rule.port == port && matches(&rule.host, name))
-    }
-
     pub fn ip_allowed(&self, ip: IpAddr, port: u16) -> bool {
         self.allow_ip
             .iter()
@@ -310,52 +279,13 @@ mod tests {
     }
 
     #[test]
-    fn ssh_rule_matches_host_and_port() {
-        let p = policy(
-            r#"
-            [[ssh]]
-            host = "github.com"
-            [[ssh]]
-            host = "*.internal.example"
-            port = 2222
-            "#,
-        );
-        assert_eq!(p.ssh_rule("GitHub.com", 22), Some(0));
-        assert_eq!(p.ssh_rule("github.com", 443), None);
-        assert_eq!(p.ssh_rule("gitlab.com", 22), None);
-        assert_eq!(p.ssh_rule("a.internal.example", 2222), Some(1));
-        assert_eq!(p.ssh_rule("a.internal.example", 22), None);
-        assert_eq!(Policy::default().ssh_rule("github.com", 22), None);
-    }
-
-    #[test]
-    fn ssh_key_sources() {
-        let p = policy(
-            r#"
-            [[ssh]]
-            host = "a"
-            [[ssh]]
-            host = "b"
-            key = "agent"
-            [[ssh]]
-            host = "c"
-            key.command = ["op", "read", "op://dev/key"]
-            [[ssh]]
-            host = "d"
-            key.file = "/keys/id_ed25519"
-            "#,
-        );
-        assert_eq!(p.ssh[0].key, KeySource::Agent);
-        assert_eq!(p.ssh[1].key, KeySource::Agent);
-        assert_eq!(p.ssh[2].key, KeySource::Command(vec!["op".into(), "read".into(), "op://dev/key".into()]));
-        assert_eq!(p.ssh[3].key, KeySource::File("/keys/id_ed25519".into()));
-        assert!(toml::from_str::<Policy>("[[ssh]]\nhost = \"a\"\nkey = \"typo\"").is_err());
-        assert_eq!(p.ssh_host_key, None);
-        assert!(!p.sniff && p.ssh[0].ip.is_empty());
-        let p = policy("sniff = true\n[[ssh]]\nhost = \"github.com\"\nip = [\"140.82.112.0/20\"]");
-        assert!(p.sniff && p.ssh[0].ip[0].contains(Ipv4Addr::new(140, 82, 121, 4).into()));
-        let p = policy("ssh_host_key.file = \"/keys/host\"");
-        assert_eq!(p.ssh_host_key, Some(KeySource::File("/keys/host".into())));
+    fn ssh_agent_keys_name_their_hosts() {
+        let p = policy("sniff = true\n[[ssh_agent]]\nkey.file = \"/keys/id_ed25519\"\nhosts = [\"github.com\"]");
+        assert!(p.sniff);
+        assert_eq!(p.ssh_agent[0].key, SecretSource::File("/keys/id_ed25519".into()));
+        assert_eq!(p.ssh_agent[0].hosts, vec!["github.com".to_string()]);
+        assert!(toml::from_str::<Policy>("[[ssh_agent]]\nkey.file = \"/k\"").is_err(), "hosts are required");
+        assert!(toml::from_str::<Policy>("[[ssh]]\nhost = \"github.com\"").is_err(), "relaying is gone");
     }
 
     #[test]

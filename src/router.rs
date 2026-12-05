@@ -5,7 +5,7 @@ use crate::fakeip::{self, FakeIpPool};
 use crate::http;
 use crate::policy::{Hidden, Http, Policy, SecretSource, normalize};
 use crate::sniff::{self, Sniff};
-use crate::ssh;
+use crate::sshagent;
 use futures::{SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket, udp::UdpMsg};
 use serde_json::json;
@@ -144,9 +144,8 @@ pub(crate) struct Shared {
     client: String,
     policy: Policy,
     pool: Mutex<FakeIpPool>,
-    ssh_host_key: russh::keys::PrivateKey,
-    /// Login key per `policy.ssh` rule, loaded once at startup; None means ssh-agent.
-    ssh_keys: Vec<Option<Arc<russh::keys::PrivateKey>>>,
+    /// The keys this client's ssh-agent signs with, loaded once at startup.
+    ssh_keys: Vec<sshagent::Key>,
     /// Present when the policy has `http` rules.
     http: Option<http::Inserter>,
     /// Environment variables for the client's tools, sent when it connects.
@@ -177,9 +176,7 @@ impl Shared {
                 return Err(io::Error::other(format!("{name} is set by two apps")));
             }
         }
-        let ssh_keys = policy.ssh.iter().map(|rule| ssh::load_key(&rule.key));
-        let ssh_keys = ssh_keys.collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
-        let ssh_host_key = ssh::host_key(policy.ssh_host_key.as_ref()).map_err(io::Error::other)?;
+        let ssh_keys = sshagent::load(&policy.ssh_agent).map_err(io::Error::other)?;
         let http = match (policy.http.is_empty(), ca) {
             (true, _) => None,
             (false, None) => return Err(io::Error::other("http rules need the proxy's CA")),
@@ -188,7 +185,7 @@ impl Shared {
                 Some(http::Inserter::new(&policy.http, ca, upstream).map_err(io::Error::other)?)
             }
         };
-        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_host_key, ssh_keys, http, env }))
+        Ok(Arc::new(Shared { client, policy, pool: Mutex::default(), ssh_keys, http, env }))
     }
 
 
@@ -281,6 +278,10 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
     while let Some((stream, src, dst)) = listener.next().await {
         let shared = shared.clone();
         tokio::spawn(async move {
+            if dst == sshagent::ADDR {
+                let report = |action: &str, reason: &str| shared.log("ssh-agent", src, dst, None, action, reason);
+                return sshagent::serve(stream, &shared.ssh_keys, &sshagent::known_hosts, report).await;
+            }
             match shared.decide(dst) {
                 Ok(target) => forward(shared, stream, src, dst.to_string(), target).await,
                 Err(_) if shared.policy.sniff && is_bare_ip(dst) => by_bare_ip(shared, stream, src, dst).await,
@@ -295,23 +296,6 @@ fn is_bare_ip(dst: SocketAddr) -> bool {
     !fakeip::is_fake(dst.ip())
 }
 
-/// The `ssh` rule host that a bare IP stands for, if any. Wildcard rules cannot
-/// match: there would be no name to log in to.
-async fn ssh_host_by_ip(policy: &Policy, ip: IpAddr, port: u16) -> Option<String> {
-    for rule in policy.ssh.iter().filter(|rule| rule.port == port && !rule.host.contains('*')) {
-        let matched = if rule.ip.is_empty() {
-            let resolved = tokio::net::lookup_host((rule.host.as_str(), port)).await;
-            resolved.is_ok_and(|mut addrs| addrs.any(|addr| addr.ip() == ip))
-        } else {
-            rule.ip.iter().any(|cidr| cidr.contains(ip))
-        };
-        if matched {
-            return Some(normalize(&rule.host));
-        }
-    }
-    None
-}
-
 /// Works out which host a connection to a bare IP is meant for, then treats it
 /// exactly like a connection that named that host. The address the client chose
 /// is not used again: the router resolves the name itself.
@@ -319,10 +303,6 @@ async fn by_bare_ip<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst:
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let ip = dst.ip();
-    if let Some(name) = ssh_host_by_ip(&shared.policy, ip, dst.port()).await {
-        return forward(shared, stream, src, dst.to_string(), Target::Host(name, dst.port())).await;
-    }
     let mut seen = Vec::new();
     let read = async {
         loop {
@@ -421,8 +401,8 @@ where
     }
 }
 
-/// Carries one allowed TCP connection to its target: through the SSH login for
-/// destinations with an `ssh` rule, untouched otherwise. `dst` is only for the log.
+/// Carries one allowed TCP connection to its target: through secret insertion for
+/// hosts with an `http` rule, untouched otherwise. `dst` is only for the log.
 pub(crate) async fn forward<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, target: Target)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -432,22 +412,6 @@ where
         && let Some(rule) = shared.policy.http_rule(name)
     {
         return intercept(shared.clone(), stream, src, dst, name.clone(), *port, rule).await;
-    }
-    if let Target::Host(name, port) = &target
-        && let Some(rule) = shared.policy.ssh_rule(name, *port)
-    {
-        return match resolve(&target, &shared.policy).await {
-            Ok(addrs) => {
-                let (logger, name) = (shared.clone(), name.clone());
-                let report = {
-                    let name = name.clone();
-                    move |action: &str, reason: &str| logger.log("ssh", src, &dst, Some(&name), action, reason)
-                };
-                let (host_key, key) = (shared.ssh_host_key.clone(), shared.ssh_keys[rule].clone());
-                ssh::proxy(stream, host_key, key, addrs, name, *port, report).await
-            }
-            Err(e) => shared.log("ssh", src, &dst, host, "error", &e.to_string()),
-        };
     }
     let connect = async {
         let addrs = resolve(&target, &shared.policy).await?;

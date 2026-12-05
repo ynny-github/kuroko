@@ -99,14 +99,13 @@ kuroko revoke /path/to/kuroko.toml agent-mac
 [client.agent-mac]
 sniff = true
 
-[[client.agent-mac.ssh]]
-host = "github.com"
-ip = ["140.82.112.0/20"]   # この範囲への 22 番を github.com とみなす。省略すると host をその場で名前解決して照合する
+[[client.agent-mac.allow_ip]]   # ホスト名の読めない ssh は、宛先を IP で許す
+cidr = "140.82.112.0/20"
+port = 22
 ```
 
 - `sniff = true` のとき、IP 宛ての接続は最初の数バイトからホスト名を読みます(TLS の SNI、HTTP の Host)。読めた名前を、名前で指定された接続と同じに扱います。client が選んだ IP は使わず、kuroko が自分で名前解決した先につなぎます。
-- ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない)は、`allow_ip` か `ssh` の規則に一致しなければ拒否します。
-- SSH には読めるホスト名がないので、`ssh` の規則の `ip`(なければ `host` の名前解決の結果)と宛先の IP を照合します。
+- ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない。SSH もこれにあたる)は、`allow_ip` に一致しなければ拒否します。
 
 判定の記録は、1 件につき 1 行の JSON で標準エラーに出ます。
 
@@ -189,54 +188,23 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 - トークンは、proxy の起動時に `gh auth token`(proxy を動かすユーザーの gh のログイン)から 1 回だけ読みます。トークンを変えたら proxy を再起動します。
 - proxy は `api.github.com`、`uploads.github.com`、`raw.githubusercontent.com` への要求の `Authorization` を `Bearer <トークン>` に、`github.com`(git over HTTPS)への要求を `Basic`(ユーザー名 `x-access-token`)に上書きします。
 - client には `GH_TOKEN`(ダミー)が届きます。gh はこれでログイン済みとして動きます。git には何も要りません。
-- git over SSH は扱いません。
+- git over SSH には、下の ssh-agent を使います。
 
-## SSH のログインを肩代わりする
-
-```toml
-[[client.default.ssh]]
-host = "github.com"
-port = 22                # 省略すると 22
-```
-
-この宛先への SSH は kuroko が終端し、kuroko が持つ鍵で本物の宛先にログインし直します。
-エージェント側は鍵を持つ必要がなく、どんな認証を申し出ても受け入れられます。ユーザー名はエージェントが指定したものをそのまま使います。
-
-鍵の取得元は規則ごとに `key` で選びます。
+## ssh に proxy の鍵で署名させる
 
 ```toml
-key = "agent"                                              # 省略時。ssh-agent(SSH_AUTH_SOCK)に署名を頼む
-key.command = ["op", "read", "op://dev/github/private_key"] # 起動時に実行し、出力を鍵として読む
-key.file = "/path/to/id_ed25519"                           # 起動時にファイルから読む
+[[client.default.ssh_agent]]
+key.file = "/path/to/id_ed25519"   # key.command = [...] も書ける。起動時に 1 回読む
+hosts = ["github.com"]             # この鍵でログインしてよい接続先
 ```
 
-- `agent` では鍵は ssh-agent の外に出ません。ssh-agent にある鍵を順に試します。
-- `command` と `file` では、鍵は起動時に 1 回読み込まれ、kuroko のメモリに置かれます。読み込めなければ kuroko は起動しません。パスフレーズ付きの鍵には対応していません。
+client の ssh には、proxy が ssh-agent として見えます(ADR 0009)。鍵は client に渡らず、署名だけを貸します。ssh は接続先と直接、暗号化したままつながるので、本物のホスト鍵を確かめられ、ポート転送なども使えます。
 
-- 本物の宛先のホスト鍵は、kuroko を動かすユーザーの `~/.ssh/known_hosts` に登録されている必要があります。未登録や不一致の場合はログインを拒否します。
-- エージェントに見せるホスト鍵は、指定がなければ kuroko が起動のたびに作ります。固定する方法は下の「ホスト鍵を固定する」を見てください。
-- 中継するのはコマンド実行、シェル、サブシステム(sftp)です。ポート転送、X11、agent の転送は断ります。
-- 規則のない宛先への SSH は、ほかの TCP と同じく中身に触れずに中継します。
-
-### ホスト鍵を固定する
-
-エージェントの ssh から見ると、接続先のホスト鍵は本物のものではなく kuroko のものになります。
-鍵を固定して、その公開鍵をエージェント側で信頼させると、ホスト鍵の検証を切らずに使えます。
-
-```sh
-ssh-keygen -t ed25519 -N '' -f kuroko_host_key   # kuroko 側で 1 回だけ作る
-```
-
-```toml
-[client.default]
-ssh_host_key.file = "/path/to/kuroko_host_key"   # key と同じく command も使える
-```
-
-エージェント側の `known_hosts` に、公開鍵(`kuroko_host_key.pub` の先頭 2 項目)を 1 行置きます。`*` はすべての宛先に一致します。
-
-```
-* ssh-ed25519 AAAA...
-```
+- `kuroko-tun` は、流し分けたユーザーだけが使えるソケット `/var/run/kuroko/ssh-agent.sock` を作り、`SSH_AUTH_SOCK` をそこに向けます。
+- proxy が署名するのは、ssh が `session-bind@openssh.com` で伝えたセッションが、`hosts` のホスト鍵のサーバーとのもので、ホスト鍵の署名が正しく、頼まれたのがそのセッションのログインのときだけです。
+- ホスト鍵は、proxy が起動時に `hosts` の各ホスト(22 番)から自分で受け取り、`state/ssh_host_keys` に記録します。記録のあるホストは取り直さないので、鍵が変わると署名しません。正当な変更なら、その行を消して proxy を再起動します。proxy を動かすユーザーの `~/.ssh/known_hosts` にある鍵も信じます。OpenSSH 8.9 より前の ssh は `session-bind` を送らないので、署名しません。
+- 鍵の追加、削除、ロック、転送された agent からの署名は断ります。
+- ssh の通信そのものは、ほかの TCP と同じく `allow_ip` で許した宛先にだけ届きます。
 
 ## テスト
 

@@ -24,6 +24,9 @@ const SOCKET: &str = "/var/run/kuroko-tun.sock";
 const PF_TOKEN: &str = "/var/run/kuroko-tun.pf-token";
 const LOG: &str = "/var/log/kuroko-tun.log";
 const ANCHOR: &str = "com.apple/kuroko";
+/// The steered user's ssh-agent: each connection is carried to the proxy's (ADR 0009).
+const AGENT_DIR: &str = "/var/run/kuroko";
+const AGENT_SOCKET: &str = "/var/run/kuroko/ssh-agent.sock";
 
 // A private point-to-point pair for the interface.
 const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
@@ -157,6 +160,7 @@ pub async fn daemon(steer: Steer) -> Result<(), String> {
     let listener = UnixListener::bind(SOCKET).map_err(|e| format!("{SOCKET}: {e}"))?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
     eprintln!("kuroko-tun: {tun_name} ready, waiting for an invitation on {SOCKET}");
+    serve_agent(&steer)?;
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut session: Option<JoinHandle<()>> = None;
@@ -164,6 +168,7 @@ pub async fn daemon(steer: Steer) -> Result<(), String> {
         tokio::select! {
             _ = stop.recv() => {
                 let _ = pf.set(None, None);
+                let _ = fs::remove_dir_all(AGENT_DIR);
                 let _ = fs::remove_file(SOCKET);
                 return Ok(());
             }
@@ -311,6 +316,35 @@ fn untrust_ca() {
     }
 }
 
+/// Opens the ssh-agent socket for the steered users and carries each connection
+/// through the TUN to the proxy, which answers with this client's keys.
+fn serve_agent(steer: &Steer) -> Result<(), String> {
+    let _ = fs::remove_dir_all(AGENT_DIR);
+    fs::create_dir_all(AGENT_DIR).map_err(|e| format!("{AGENT_DIR}: {e}"))?;
+    let listener = UnixListener::bind(AGENT_SOCKET).map_err(|e| format!("{AGENT_SOCKET}: {e}"))?;
+    let mode = match steer {
+        Steer::User(name) => {
+            let id = |flag| run("/usr/bin/id", &[flag, name]).ok().and_then(|id| id.trim().parse::<u32>().ok());
+            std::os::unix::fs::chown(AGENT_SOCKET, id("-u"), id("-g")).map_err(|e| format!("{AGENT_SOCKET}: {e}"))?;
+            0o600
+        }
+        Steer::All => 0o666,
+    };
+    fs::set_permissions(AGENT_SOCKET, fs::Permissions::from_mode(mode)).map_err(|e| format!("{AGENT_SOCKET}: {e}"))?;
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // Until joined nothing answers through the TUN: give up rather than hang ssh.
+                let connect = tokio::net::TcpStream::connect(kuroko::sshagent::ADDR);
+                if let Ok(Ok(mut proxy)) = tokio::time::timeout(Duration::from_secs(5), connect).await {
+                    let _ = tokio::io::copy_bidirectional(&mut conn, &mut proxy).await;
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
 /// Replaces the steered user's environment with the proxy's list: in shells,
 /// through a line in their startup files, and in apps the user starts, through launchd.
 fn apply_env(steer: &Steer, joined: &Joined) {
@@ -319,6 +353,7 @@ fn apply_env(steer: &Steer, joined: &Joined) {
     }
     let mut vars = joined.env.clone();
     vars.push(("NODE_EXTRA_CA_CERTS".to_string(), CA_FILE.to_string()));
+    vars.push(("SSH_AUTH_SOCK".to_string(), AGENT_SOCKET.to_string()));
     let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
     let removed: Vec<String> = old.names.iter().filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
     let user = match steer {
@@ -623,6 +658,7 @@ pub fn uninstall() -> Result<(), String> {
     restore_dns()?;
     remove_env();
     untrust_ca();
+    let _ = fs::remove_dir_all(AGENT_DIR);
     for path in [PLIST, BIN, SOCKET] {
         let _ = fs::remove_file(path);
     }
@@ -706,6 +742,11 @@ mod tests {
         let all = EnvState { names: vec!["A".into()], ..Default::default() };
         assert_eq!(EnvState::parse(&all.to_string()), all);
         assert_eq!(EnvState::parse(""), EnvState::default());
+    }
+
+    #[test]
+    fn the_agent_address_is_the_tun_peer() {
+        assert_eq!(kuroko::sshagent::ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
     }
 
     #[test]

@@ -3,10 +3,10 @@
 //! the client so a bad list cannot break its shells.
 
 /// Names a list must not set. They would break shells or change what code runs;
-/// the last is set by the client itself. A guard against mistakes, not a boundary.
+/// the last two are set by the client itself. A guard against mistakes, not a boundary.
 const DENIED: &[&str] = &[
     "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "NODE_OPTIONS", "BASH_ENV", "ENV", "ZDOTDIR", "PYTHONPATH",
-    "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS", "NODE_EXTRA_CA_CERTS",
+    "PYTHONSTARTUP", "PERL5OPT", "RUBYOPT", "JAVA_TOOL_OPTIONS", "NODE_EXTRA_CA_CERTS", "SSH_AUTH_SOCK",
 ];
 const DENIED_PREFIXES: &[&str] = &["LD_", "DYLD_"];
 

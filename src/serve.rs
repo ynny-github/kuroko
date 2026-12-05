@@ -39,6 +39,11 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     let acceptor = TlsAcceptor::from(Arc::new(tls::server_config(&me).map_err(io::Error::other)?));
     let (ca_cert, ca_key) = state.proxy_ca()?;
     let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
+    let mut hosts: Vec<String> = config.client.values().flat_map(|p| p.ssh_agent.iter().flat_map(|k| k.hosts.clone())).collect();
+    hosts.sort();
+    hosts.dedup();
+    // In the background: an unreachable host must not hold up the proxy.
+    tokio::spawn(crate::sshagent::pin_host_keys(state.ssh_host_keys(), hosts));
     let mut clients = HashMap::new();
     for (name, policy) in config.client {
         clients.insert(name.clone(), Shared::new(name, policy, Some(ca.clone()))?);
