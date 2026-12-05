@@ -175,7 +175,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 
 - proxy を動かすユーザーで、先に `claude` を起動して `/login` を済ませておきます。proxy はそのログインを macOS ではキーチェーンから、ほかの OS では `~/.claude/.credentials.json` から読みます。ログインがなければ proxy は起動しません。
 - proxy は `api.anthropic.com` と `mcp-proxy.anthropic.com` への要求の `Authorization` を、そのログインのトークンで上書きします。
-- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-tun` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env` に書き、`/etc/zshenv` から流し分けたユーザーの zsh に読ませます。デスクトップのアプリには `launchctl setenv` で渡します。どれも、すでに動いているプロセスには届きません。
+- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-tun` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env.sh`(zsh と bash)と `/etc/kuroko/env.fish` に書きます。zsh は `/etc/zshenv`、bash は `/etc/bashrc` に足した 1 行から読み、`--user` のときは流し分けたユーザーの uid のときだけ読みます。fish は、`--user` ではそのユーザーの `~/.config/fish/conf.d/kuroko.fish`、`--all` では `/usr/local/share/fish/vendor_conf.d/kuroko.fish` から読みます。デスクトップのアプリには `launchctl setenv` で渡します。対話のシェルはプロンプトのたびに読み直すので、開いたままのシェルでも次のコマンドから新しい値が効きます。すでに動いているプログラムには届きません。
 - トークンの期限が 5 分を切ると、proxy は proxy のユーザーで `claude mcp list` を実行し、Claude Code にトークンを更新させます。`claude` に `PATH` が通っている必要があります。
 - 設定を変えたら proxy を再起動します。client は再接続したときに新しい環境変数を受け取ります。
 
