@@ -1,7 +1,5 @@
-//! The client's parts that do not depend on its platform: joining the proxy and
-//! turning the proxy's environment list into shell scripts.
+//! The client: a small core that steers the host's traffic and carries it to the
+//! proxy, and one slice per feature (ADR 0011).
 
-pub mod join;
-pub mod shell;
-pub mod sshconnect;
-pub mod tls;
+pub mod core;
+pub mod features;

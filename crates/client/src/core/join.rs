@@ -1,6 +1,6 @@
 //! The client's side of joining: connect, say hello, and take what the proxy hands over.
 
-use crate::tls;
+use crate::core::tls;
 use kuroko_shared::join::identity::Identity;
 use kuroko_shared::join::{CA_LIMIT, ENV_LIMIT, HELLO_LIMIT, Hello, Reply, read_frame, write_frame};
 use std::fmt;

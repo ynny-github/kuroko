@@ -1,6 +1,6 @@
 # コードは小さな core と機能ごとのスライスに分ける
 
-proxy と client の crate は、それぞれ `core/` と `features/<機能>/` に分ける。core はどの機能にも要る土台(proxy: 状態のフォルダー、router の本体、client を受け入れる `serve`、挿入の規則や secret の読み方などの共通の型。client: proxy との接続でパケットを運ぶ carrier、流し分け、デーモン、setup と uninstall の手順)である。機能は、1 つの機能のコードを 1 か所にまとめたものである(`join`、`network`、`http`、`apps`、`env`、`ssh`、`service`)。機能を足したり外したりするとき、触る場所はその機能のスライスと、組み立ての 1 行に閉じる。
+proxy と client の crate は、それぞれ `core/` と `features/<機能>/` に分ける。core はどの機能にも要る土台(proxy: 状態のフォルダー、router の本体、client を受け入れる `serve`、挿入の規則や secret の読み方などの共通の型。client: proxy への参加と接続、パケットを運ぶ carrier、流し分け、デーモン、setup と uninstall の手順)である。機能は、1 つの機能のコードを 1 か所にまとめたものである(`join`、`network`、`http`、`apps`、`env`、`ssh`、`service`)。機能を足したり外したりするとき、触る場所はその機能のスライスと、組み立ての 1 行に閉じる。
 
 依存は「組み立て → features → core」の一方通行にする。core は機能を知らない。core が機能を呼ぶところは、core が口(trait)を定義し、機能がそれを実装し、組み立てるところで差し込む。組み立ては、proxy では `src/app.rs`(結合テストや例も同じ組み立てを使うので、ライブラリの中に置く)、client では `src/main.rs` が行う。機能どうしも直接は依存せず、core の口を通す。shared の crate は、どこからでも使える末端のライブラリとし、両側の約束(やりとりの形式、定数、入力だけで決まる関数)だけを置き、振る舞いは置かない。shared のモジュールは、約束が属する機能の名前にする。
 

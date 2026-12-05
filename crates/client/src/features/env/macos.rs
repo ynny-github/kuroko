@@ -1,0 +1,239 @@
+//! macOS: the environment as scripts for zsh, bash and fish, a line in the shells'
+//! startup files to load them, and launchd for apps.
+
+use super::shell;
+use crate::core::feature::Feature;
+use crate::core::join::Joined;
+use crate::core::os::{launchctl, run};
+use crate::core::steer::Steer;
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+/// The steered user's environment from the proxy (ADR 0008), as scripts the shells read.
+const ENV_SH: &str = "/etc/kuroko/env.sh";
+const ENV_FISH: &str = "/etc/kuroko/env.fish";
+/// Whose environment it is and which names it set, to undo it later.
+const ENV_STATE: &str = "/etc/kuroko/state";
+/// Startup files that load env.sh: every zsh reads the first, bash's login shells the second.
+const SHELL_STARTUP: [&str; 2] = ["/etc/zshenv", "/etc/bashrc"];
+/// fish has no single file every user reads; with --all this one is.
+const FISH_SYSTEM: &str = "/usr/local/share/fish/vendor_conf.d/kuroko.fish";
+const HOOK_BEGIN: &str = "# kuroko-tun: begin";
+const HOOK_END: &str = "# kuroko-tun: end";
+
+pub struct Env;
+
+impl Feature for Env {
+    fn connected(&self, steer: &Steer, _: &Joined, env: &[(String, String)]) {
+        apply_env(steer, env);
+    }
+
+    fn uninstall(&self) {
+        remove_env();
+    }
+}
+
+/// Replaces the steered user's environment with the proxy's list: in shells,
+/// through a line in their startup files, and in apps the user starts, through launchd.
+fn apply_env(steer: &Steer, vars: &[(String, String)]) {
+    let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
+    let removed: Vec<String> = old.names.iter().filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
+    let user = match steer {
+        Steer::User(name) => match run("/usr/bin/id", &["-u", name]) {
+            Ok(uid) => Some((name.clone(), uid.trim().to_string())),
+            Err(e) => return eprintln!("kuroko-tun: {e}"),
+        },
+        Steer::All => None,
+    };
+    let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), launchd: gui_uid(steer), names: vars.iter().map(|(n, _)| n.clone()).collect() };
+    // Each file is replaced whole, so a shell never reads half of one.
+    let replace = |path: &str, text: &str| fs::write(format!("{path}.new"), text).and_then(|_| fs::rename(format!("{path}.new"), path));
+    let written = fs::create_dir_all("/etc/kuroko")
+        .and_then(|_| replace(ENV_SH, &shell::posix_script(vars, &removed, ENV_SH)))
+        .and_then(|_| replace(ENV_FISH, &shell::fish_script(vars, &removed, ENV_FISH)))
+        .and_then(|_| replace(ENV_STATE, &state.to_string()));
+    if let Err(e) = written {
+        return eprintln!("kuroko-tun: /etc/kuroko: {e}");
+    }
+    let _ = fs::remove_file("/etc/kuroko/env"); // the single file of earlier versions
+    let uid = user.as_ref().map(|(_, uid)| uid.as_str());
+    for startup in SHELL_STARTUP {
+        let text = fs::read_to_string(startup).unwrap_or_default();
+        let loaded = format!("{}{}", without_hook(&text), loader(uid));
+        if loaded != text
+            && let Err(e) = fs::write(startup, loaded)
+        {
+            eprintln!("kuroko-tun: {startup}: {e}");
+        }
+    }
+    let fish = format!("test -r {ENV_FISH}; and source {ENV_FISH}\n");
+    let fished = match &user {
+        Some((name, _)) => as_user(name, FISH_USER_WRITE, &fish),
+        None => fs::create_dir_all(std::path::Path::new(FISH_SYSTEM).parent().unwrap()).and_then(|_| fs::write(FISH_SYSTEM, &fish)).map_err(|e| e.to_string()),
+    };
+    if let Err(e) = fished {
+        eprintln!("kuroko-tun: fish: {e}");
+    }
+    if let Some(old_uid) = &old.launchd {
+        let kept = |name: &&String| state.launchd.as_ref() == Some(old_uid) && state.names.contains(name);
+        unset_gui_env(old_uid, old.names.iter().filter(|name| !kept(name)));
+    }
+    // Only apps started after this see them, as with any launchd variable.
+    if let Some(uid) = &state.launchd {
+        for (name, value) in vars {
+            let _ = launchctl(&["asuser", uid, "/bin/launchctl", "setenv", name, value]);
+        }
+    }
+}
+
+/// Removes what `apply_env` added.
+fn remove_env() {
+    let state = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
+    if let Some(uid) = &state.launchd {
+        unset_gui_env(uid, state.names.iter());
+    }
+    for startup in SHELL_STARTUP {
+        let text = fs::read_to_string(startup).unwrap_or_default();
+        let rest = without_hook(&text);
+        if rest != text {
+            let _ = if rest.trim().is_empty() { fs::remove_file(startup) } else { fs::write(startup, rest) };
+        }
+    }
+    let _ = match &state.user {
+        Some(name) => as_user(name, FISH_USER_REMOVE, ""),
+        None => fs::remove_file(FISH_SYSTEM).map_err(|e| e.to_string()),
+    };
+    for file in [ENV_SH, ENV_FISH, ENV_STATE] {
+        let _ = fs::remove_file(file);
+    }
+    // Other features keep files here too; the folder goes once they have removed theirs.
+    let _ = fs::remove_dir("/etc/kuroko");
+}
+
+/// Writes stdin to the user's fish conf.d, as that user so a link planted in the
+/// home cannot make root write elsewhere. Users without fish get nothing.
+const FISH_USER_WRITE: &str = r#"[ -d "$HOME/.config/fish" ] || exit 0; mkdir -p "$HOME/.config/fish/conf.d" && cat > "$HOME/.config/fish/conf.d/kuroko.fish""#;
+const FISH_USER_REMOVE: &str = r#"rm -f "$HOME/.config/fish/conf.d/kuroko.fish""#;
+
+fn as_user(name: &str, script: &str, input: &str) -> Result<(), String> {
+    let mut child = Command::new("/usr/bin/sudo")
+        .args(["-u", name, "-H", "/bin/sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child.stdin.take().unwrap().write_all(input.as_bytes()).map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(())
+}
+
+fn unset_gui_env<'a>(uid: &str, names: impl Iterator<Item = &'a String>) {
+    for name in names {
+        let _ = launchctl(&["asuser", uid, "/bin/launchctl", "unsetenv", name]);
+    }
+}
+
+/// The user whose apps get the variables: the steered one, or with --all whoever is at the screen.
+fn gui_uid(steer: &Steer) -> Option<String> {
+    let uid = match steer {
+        Steer::User(name) => run("/usr/bin/id", &["-u", name]),
+        Steer::All => run("/usr/bin/stat", &["-f", "%u", "/dev/console"]),
+    };
+    uid.ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
+}
+
+/// What was applied, kept in ENV_STATE.
+#[derive(Debug, Default, PartialEq)]
+struct EnvState {
+    user: Option<String>,
+    launchd: Option<String>,
+    names: Vec<String>,
+}
+
+impl EnvState {
+    fn parse(text: &str) -> EnvState {
+        let mut state = EnvState::default();
+        for line in text.lines() {
+            match line.split_once(' ') {
+                Some(("user", name)) => state.user = Some(name.to_string()),
+                Some(("launchd", uid)) => state.launchd = Some(uid.to_string()),
+                Some(("names", names)) => state.names = names.split_whitespace().map(str::to_string).collect(),
+                _ => {}
+            }
+        }
+        state
+    }
+}
+
+impl std::fmt::Display for EnvState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(user) = &self.user {
+            writeln!(f, "user {user}")?;
+        }
+        if let Some(uid) = &self.launchd {
+            writeln!(f, "launchd {uid}")?;
+        }
+        writeln!(f, "names {}", self.names.join(" "))
+    }
+}
+
+/// The lines a startup file gets: with --user only that uid loads env.sh.
+/// zsh and bash both set UID themselves, so no command runs for other users.
+fn loader(uid: Option<&str>) -> String {
+    let only = uid.map(|uid| format!("[ \"${{UID-}}\" = {uid} ] && ")).unwrap_or_default();
+    format!("{HOOK_BEGIN}\n{only}[ -r {ENV_SH} ] && . {ENV_SH}\n{HOOK_END}\n")
+}
+
+fn without_hook(text: &str) -> String {
+    let mut inside = false;
+    let mut kept = String::new();
+    for line in text.split_inclusive('\n') {
+        match line.trim_end() {
+            HOOK_BEGIN => inside = true,
+            HOOK_END => inside = false,
+            _ if !inside => kept.push_str(line),
+            _ => {}
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_loader_is_added_once_and_removed_cleanly() {
+        let mine = "export EDITOR=vi\n";
+        let loaded = format!("{mine}{}", loader(Some("502")));
+        assert!(loaded.contains(r#"[ "${UID-}" = 502 ] && [ -r /etc/kuroko/env.sh ] && . /etc/kuroko/env.sh"#));
+        assert_eq!(without_hook(&loaded), mine);
+        assert_eq!(format!("{}{}", without_hook(&loaded), loader(Some("502"))), loaded, "applying again changes nothing");
+        assert!(loader(None).contains("\n[ -r /etc/kuroko/env.sh ] && . /etc/kuroko/env.sh\n"));
+    }
+    #[test]
+    fn the_loader_only_loads_for_its_uid() {
+        let me = std::process::Command::new("/usr/bin/id").arg("-u").output().unwrap();
+        let me = String::from_utf8(me.stdout).unwrap().trim().to_string();
+        for shell in ["/bin/zsh", "/bin/bash"] {
+            for (uid, expected) in [(me.as_str(), "loaded"), ("99999", "skipped")] {
+                let line = loader(Some(uid)).lines().nth(1).unwrap().replace(ENV_SH, "/dev/null");
+                let out = std::process::Command::new(shell).arg("-c").arg(format!("{line} && echo loaded || echo skipped")).output().unwrap();
+                assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected, "{shell} {uid}");
+            }
+        }
+    }
+    #[test]
+    fn env_state_round_trips() {
+        let state = EnvState { user: Some("agent".into()), launchd: Some("502".into()), names: vec!["A".into(), "B".into()] };
+        assert_eq!(EnvState::parse(&state.to_string()), state);
+        let all = EnvState { names: vec!["A".into()], ..Default::default() };
+        assert_eq!(EnvState::parse(&all.to_string()), all);
+        assert_eq!(EnvState::parse(""), EnvState::default());
+    }
+}
