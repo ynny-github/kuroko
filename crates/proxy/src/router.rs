@@ -1,6 +1,8 @@
 use crate::claude;
 use crate::dns;
 use kuroko_shared::env;
+use kuroko_shared::join::{HELLO_LIMIT, read_frame, write_frame};
+use kuroko_shared::sshconnect;
 use crate::fakeip::{self, FakeIpPool};
 use crate::http;
 use crate::policy::{Hidden, Http, Policy, SecretSource, normalize};
@@ -280,7 +282,10 @@ async fn serve_tcp(mut listener: TcpListener, shared: Arc<Shared>) {
         tokio::spawn(async move {
             if dst == kuroko_shared::SSH_AGENT_ADDR {
                 let report = |action: &str, reason: &str| shared.log("ssh-agent", src, dst, None, action, reason);
-                return sshagent::serve(stream, &shared.ssh_keys, &sshagent::known_hosts, report).await;
+                return sshagent::serve(stream, &shared.ssh_keys, report).await;
+            }
+            if dst == kuroko_shared::SSH_CONNECT_ADDR {
+                return ssh_connect(shared, stream, src).await;
             }
             match shared.decide(dst) {
                 Ok(target) => forward(shared, stream, src, dst.to_string(), target).await,
@@ -403,16 +408,24 @@ where
 
 /// Carries one allowed TCP connection to its target: through secret insertion for
 /// hosts with an `http` rule, untouched otherwise. `dst` is only for the log.
-pub(crate) async fn forward<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, target: Target)
+pub(crate) async fn forward<S>(shared: Arc<Shared>, stream: S, src: SocketAddr, dst: String, target: Target)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let host = host_of(&target);
     if let Target::Host(name, port) = &target
         && let Some(rule) = shared.policy.http_rule(name)
     {
         return intercept(shared.clone(), stream, src, dst, name.clone(), *port, rule).await;
     }
+    relay(shared, stream, src, dst, target).await
+}
+
+/// Connects to the target and passes the bytes both ways, untouched.
+async fn relay<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr, dst: String, target: Target)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let host = host_of(&target);
     let connect = async {
         let addrs = resolve(&target, &shared.policy).await?;
         // Tries each address in turn until one connects.
@@ -429,6 +442,35 @@ where
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
         }
         Err(e) => shared.log("tcp", src, &dst, host, "error", &e.to_string()),
+    }
+}
+
+/// A client's ssh asking for a host by name (ADR 0009). SSH carries no host name
+/// of its own, so this is the only way it reaches a name in the `ssh` list.
+async fn ssh_connect<S>(shared: Arc<Shared>, mut stream: S, src: SocketAddr)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(request) = tokio::time::timeout(CONNECT_TIMEOUT, read_frame(&mut stream, HELLO_LIMIT)).await.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())) else {
+        return;
+    };
+    let request = String::from_utf8_lossy(&request).into_owned();
+    let decided = match sshconnect::parse_request(&request) {
+        None => Err("bad request"),
+        Some((host, port)) if !shared.policy.ssh_allowed(host, port) => Err("not in the ssh list"),
+        Some((host, port)) => decide_named(host, port, &shared.policy).map(|target| (format!("{host}:{port}"), target)),
+    };
+    match decided {
+        Ok((dst, target)) => {
+            if write_frame(&mut stream, sshconnect::answer(Ok(())).as_bytes()).await.is_ok() {
+                // Not `forward`: an http rule for the same name must not take SSH for HTTP.
+                relay(shared, stream, src, dst, target).await;
+            }
+        }
+        Err(reason) => {
+            shared.log("ssh", src, kuroko_shared::SSH_CONNECT_ADDR, Some(&request), "deny", reason);
+            let _ = write_frame(&mut stream, sshconnect::answer(Err(reason)).as_bytes()).await;
+        }
     }
 }
 
@@ -526,6 +568,43 @@ mod tests {
 
     fn policy(toml: &str) -> Policy {
         toml::from_str(toml).unwrap()
+    }
+
+    /// ssh's named request reaches a listed host and the bytes pass untouched,
+    /// even for a name that also has an http rule; an unlisted name is refused.
+    #[tokio::test]
+    async fn ssh_connect_reaches_listed_names_only() {
+        use tokio::io::AsyncWriteExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut conn, _) = server.accept().await.unwrap();
+            let mut buf = [0u8; 8];
+            let n = conn.read(&mut buf).await.unwrap();
+            conn.write_all(&buf[..n]).await.unwrap();
+        });
+        let (cert, key) = http::Ca::generate();
+        let ca = Arc::new(http::Ca::new(&cert, &key).unwrap());
+        let toml = format!(
+            "ssh = [\"localhost:{port}\"]\n[[allow_ip]]\ncidr = \"127.0.0.1\"\n[[http]]\nhost = \"localhost\"\nheader = \"X\"\nvalue = \"{{secret}}\"\nsecret.command = [\"printf\", \"s\"]"
+        );
+        let shared = Shared::new("c".into(), policy(&toml), Some(ca)).unwrap();
+        let src: SocketAddr = "10.0.0.1:1".parse().unwrap();
+
+        let (mut client, proxy_side) = tokio::io::duplex(1024);
+        tokio::spawn(ssh_connect(shared.clone(), proxy_side, src));
+        write_frame(&mut client, sshconnect::request("localhost", port).as_bytes()).await.unwrap();
+        assert_eq!(read_frame(&mut client, HELLO_LIMIT).await.unwrap(), b"ok");
+        client.write_all(b"SSH-2.0").await.unwrap();
+        let mut echoed = [0u8; 7];
+        client.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"SSH-2.0");
+
+        let (mut client, proxy_side) = tokio::io::duplex(1024);
+        tokio::spawn(ssh_connect(shared, proxy_side, src));
+        write_frame(&mut client, sshconnect::request("evil.example", 22).as_bytes()).await.unwrap();
+        let answer = read_frame(&mut client, HELLO_LIMIT).await.unwrap();
+        assert!(sshconnect::parse_answer(&String::from_utf8_lossy(&answer)).is_err());
     }
 
     #[cfg(unix)]

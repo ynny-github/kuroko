@@ -28,6 +28,8 @@ const ANCHOR: &str = "com.apple/kuroko";
 /// The steered user's ssh-agent: each connection is carried to the proxy's (ADR 0009).
 const AGENT_DIR: &str = "/var/run/kuroko";
 const AGENT_SOCKET: &str = "/var/run/kuroko/ssh-agent.sock";
+/// Makes the steered users' ssh reach hosts by name through the proxy (ADR 0009).
+const SSH_CONFIG: &str = "/etc/ssh/ssh_config.d/kuroko.conf";
 
 // A private point-to-point pair for the interface.
 const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
@@ -162,6 +164,7 @@ pub async fn daemon(steer: Steer) -> Result<(), String> {
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
     eprintln!("kuroko-tun: {tun_name} ready, waiting for an invitation on {SOCKET}");
     serve_agent(&steer)?;
+    fs::write(SSH_CONFIG, ssh_config(&steer)).map_err(|e| format!("{SSH_CONFIG}: {e}"))?;
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
     let mut session: Option<JoinHandle<()>> = None;
@@ -315,6 +318,16 @@ fn untrust_ca() {
     for hash in listed.unwrap_or_default().lines().filter_map(|l| l.strip_prefix("SHA-1 hash: ")) {
         let _ = run("/usr/bin/security", &["delete-certificate", "-Z", hash.trim(), SYSTEM_KEYCHAIN]);
     }
+}
+
+/// ssh has no host name on the wire, so the proxy could only see an address; going
+/// through `ssh-connect` names the host. A direct connection is refused by the proxy.
+fn ssh_config(steer: &Steer) -> String {
+    let who = match steer {
+        Steer::User(name) => format!("localuser {name}"),
+        Steer::All => "all".to_string(),
+    };
+    format!("# Written by kuroko-tun.\nMatch {who}\n  ProxyCommand {BIN} ssh-connect %h %p\n")
 }
 
 /// Opens the ssh-agent socket for the steered users and carries each connection
@@ -660,7 +673,7 @@ pub fn uninstall() -> Result<(), String> {
     remove_env();
     untrust_ca();
     let _ = fs::remove_dir_all(AGENT_DIR);
-    for path in [PLIST, BIN, SOCKET] {
+    for path in [PLIST, BIN, SOCKET, SSH_CONFIG] {
         let _ = fs::remove_file(path);
     }
     eprintln!("removed kuroko-tun; the steered traffic now goes out directly");
@@ -746,8 +759,15 @@ mod tests {
     }
 
     #[test]
+    fn ssh_goes_through_the_proxy_only_for_the_steered_users() {
+        assert_eq!(ssh_config(&Steer::User("agent".into())), "# Written by kuroko-tun.\nMatch localuser agent\n  ProxyCommand /usr/local/libexec/kuroko-tun ssh-connect %h %p\n");
+        assert!(ssh_config(&Steer::All).contains("Match all\n"));
+    }
+
+    #[test]
     fn the_agent_address_is_the_tun_peer() {
         assert_eq!(kuroko_shared::SSH_AGENT_ADDR.ip().to_string(), PEER, "the proxy's agent must be reached through the TUN");
+        assert_eq!(kuroko_shared::SSH_CONNECT_ADDR.ip().to_string(), PEER, "so must its ssh connections");
     }
 
     #[test]

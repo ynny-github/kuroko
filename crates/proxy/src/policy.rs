@@ -48,9 +48,13 @@ pub struct Policy {
     pub allow_ip: Vec<AllowIp>,
     #[serde(default)]
     pub http: Vec<Http>,
-    /// Keys the client may have the proxy sign with, for SSH logins to their hosts only (ADR 0009).
+    /// Keys the client may have the proxy sign SSH logins with (ADR 0009).
     #[serde(default)]
     pub ssh_agent: Vec<SshKey>,
+    /// Where the client's ssh may connect, by name: `host` or `host:port`, with
+    /// `*.` wildcards. Port 22 unless given (ADR 0009).
+    #[serde(default)]
+    pub ssh: Vec<String>,
     /// For clients whose DNS never reaches the router: take the host name from the
     /// first bytes of a connection (TLS, HTTP) instead of refusing a bare IP.
     #[serde(default)]
@@ -80,13 +84,12 @@ fn gh_token() -> SecretSource {
 #[serde(deny_unknown_fields)]
 pub struct ClaudeCode {}
 
-/// A private key the proxy signs with for the client, and the hosts it may log in to.
+/// A private key the proxy signs SSH logins with for the client. Where it can log
+/// in is wherever it is registered, so it should be the client's own key.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct SshKey {
     pub key: SecretSource,
-    /// Names as they appear in the proxy user's known_hosts, whose host keys a session must show.
-    pub hosts: Vec<String>,
 }
 
 /// A destination whose HTTPS requests get a header carrying a secret.
@@ -224,6 +227,17 @@ impl Policy {
         self.http.iter().position(|rule| matches(&rule.host, name))
     }
 
+    /// Whether the client's ssh may connect to this host and port.
+    pub fn ssh_allowed(&self, name: &str, port: u16) -> bool {
+        self.ssh.iter().any(|entry| {
+            let (pattern, allowed_port) = match entry.rsplit_once(':') {
+                Some((host, p)) => (host, p.parse().ok()),
+                None => (entry.as_str(), Some(22)),
+            };
+            allowed_port == Some(port) && matches(pattern, name)
+        })
+    }
+
     pub fn ip_allowed(&self, ip: IpAddr, port: u16) -> bool {
         self.allow_ip
             .iter()
@@ -279,13 +293,17 @@ mod tests {
     }
 
     #[test]
-    fn ssh_agent_keys_name_their_hosts() {
-        let p = policy("sniff = true\n[[ssh_agent]]\nkey.file = \"/keys/id_ed25519\"\nhosts = [\"github.com\"]");
-        assert!(p.sniff);
+    fn ssh_agent_keys_and_ssh_destinations() {
+        let p = policy("ssh = [\"github.com\", \"*.example.com\", \"git.example.org:2222\"]\n[[ssh_agent]]\nkey.file = \"/keys/id_ed25519\"");
         assert_eq!(p.ssh_agent[0].key, SecretSource::File("/keys/id_ed25519".into()));
-        assert_eq!(p.ssh_agent[0].hosts, vec!["github.com".to_string()]);
-        assert!(toml::from_str::<Policy>("[[ssh_agent]]\nkey.file = \"/k\"").is_err(), "hosts are required");
-        assert!(toml::from_str::<Policy>("[[ssh]]\nhost = \"github.com\"").is_err(), "relaying is gone");
+        assert!(p.ssh_allowed("GitHub.com", 22));
+        assert!(!p.ssh_allowed("github.com", 2222));
+        assert!(p.ssh_allowed("a.example.com", 22));
+        assert!(!p.ssh_allowed("example.com", 22), "a wildcard covers subdomains only");
+        assert!(p.ssh_allowed("git.example.org", 2222));
+        assert!(!p.ssh_allowed("git.example.org", 22));
+        assert!(!Policy::default().ssh_allowed("github.com", 22));
+        assert!(toml::from_str::<Policy>("[[ssh_agent]]\nkey.file = \"/k\"\nhosts = [\"x\"]").is_err(), "hosts are gone");
     }
 
     #[test]

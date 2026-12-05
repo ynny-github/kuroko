@@ -42,11 +42,6 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
         return Err(io::Error::other("the proxy's CA certificate is too long to hand to clients"));
     }
     let ca = Arc::new(Ca::new(&ca_cert, &ca_key).map_err(io::Error::other)?);
-    let mut hosts: Vec<String> = config.client.values().flat_map(|p| p.ssh_agent.iter().flat_map(|k| k.hosts.clone())).collect();
-    hosts.sort();
-    hosts.dedup();
-    // In the background: an unreachable host must not hold up the proxy.
-    tokio::spawn(crate::sshagent::pin_host_keys(state.ssh_host_keys(), hosts));
     let mut clients = HashMap::new();
     for (name, policy) in config.client {
         let shared = Shared::new(name.clone(), policy, Some(ca.clone()))?;

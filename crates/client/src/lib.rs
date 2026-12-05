@@ -3,4 +3,5 @@
 
 pub mod join;
 pub mod shell;
+pub mod sshconnect;
 pub mod tls;

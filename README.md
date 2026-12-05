@@ -98,14 +98,11 @@ kuroko revoke /path/to/kuroko.toml agent-mac
 ```toml
 [client.agent-mac]
 sniff = true
-
-[[client.agent-mac.allow_ip]]   # ホスト名の読めない ssh は、宛先を IP で許す
-cidr = "140.82.112.0/20"
-port = 22
+ssh = ["github.com"]   # ssh は名前で許す(下の「ssh に proxy の鍵で署名させる」)
 ```
 
 - `sniff = true` のとき、IP 宛ての接続は最初の数バイトからホスト名を読みます(TLS の SNI、HTTP の Host)。読めた名前を、名前で指定された接続と同じに扱います。client が選んだ IP は使わず、kuroko が自分で名前解決した先につなぎます。
-- ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない。SSH もこれにあたる)は、`allow_ip` に一致しなければ拒否します。
+- ホスト名が読めない接続(3 秒以内に何も送らない、TLS でも HTTP でもない)は、`allow_ip` に一致しなければ拒否します。ssh は `kuroko-tun` が名前を伝えるので、`ssh` の一覧で判定します。
 
 判定の記録は、1 件につき 1 行の JSON で標準エラーに出ます。
 
@@ -193,18 +190,19 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 ## ssh に proxy の鍵で署名させる
 
 ```toml
+[client.default]
+ssh = ["github.com", "*.example.com", "git.example.org:2222"]   # ssh で接続してよい先。ポートは省略すると 22
+
 [[client.default.ssh_agent]]
 key.file = "/path/to/id_ed25519"   # key.command = [...] も書ける。起動時に 1 回読む
-hosts = ["github.com"]             # この鍵でログインしてよい接続先
 ```
 
 client の ssh には、proxy が ssh-agent として見えます(ADR 0009)。鍵は client に渡らず、署名だけを貸します。ssh は接続先と直接、暗号化したままつながるので、本物のホスト鍵を確かめられ、ポート転送なども使えます。
 
+- **鍵は client 専用のものを作り、client に入らせたいホストにだけ登録してください。** proxy は接続先を確かめずに署名するので、鍵が使える範囲は、鍵を登録した場所そのものです。普段使いの鍵を渡すと、それが登録されたすべてのホストに入れます。GitHub のアカウントに登録した鍵は、そのアカウントが触れるすべてのリポジトリに使えます。リポジトリで絞るなら deploy key を使います。
+- 署名するのは SSH のログインだけです。コミットなどほかのデータへの署名、鍵の追加、削除、ロック、転送された agent からの依頼は断ります。
 - `kuroko-tun` は、流し分けたユーザーだけが使えるソケット `/var/run/kuroko/ssh-agent.sock` を作り、`SSH_AUTH_SOCK` をそこに向けます。
-- proxy が署名するのは、ssh が `session-bind@openssh.com` で伝えたセッションが、`hosts` のホスト鍵のサーバーとのもので、ホスト鍵の署名が正しく、頼まれたのがそのセッションのログインのときだけです。
-- ホスト鍵は、proxy が起動時に `hosts` の各ホスト(22 番)から自分で受け取り、`state/ssh_host_keys` に記録します。記録のあるホストは取り直さないので、鍵が変わると署名しません。正当な変更なら、その行を消して proxy を再起動します。proxy を動かすユーザーの `~/.ssh/known_hosts` にある鍵も信じます。OpenSSH 8.9 より前の ssh は `session-bind` を送らないので、署名しません。
-- 鍵の追加、削除、ロック、転送された agent からの署名は断ります。
-- ssh の通信そのものは、ほかの TCP と同じく `allow_ip` で許した宛先にだけ届きます。
+- `kuroko-tun` は、流し分けたユーザーの ssh に `ProxyCommand` で `kuroko-tun ssh-connect %h %p` を使わせます(`/etc/ssh/ssh_config.d/kuroko.conf`)。ssh の接続先の名前が proxy に届き、proxy は `ssh` の一覧にある名前だけをつなぎます。この道を通らない直接の接続は、`allow_ip` になければ拒否されます。ほかの `ProxyCommand` や `-J` とは組み合わせにくくなります。
 
 ## テスト
 

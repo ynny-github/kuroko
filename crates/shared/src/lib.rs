@@ -4,6 +4,7 @@
 pub mod env;
 pub mod identity;
 pub mod join;
+pub mod sshconnect;
 pub mod tls;
 
 use std::io;
@@ -14,6 +15,9 @@ pub const CA_NAME: &str = "kuroko proxy CA";
 
 /// Where a client reaches the proxy's ssh-agent: the far end of its TUN, which only it can route to (ADR 0009).
 pub const SSH_AGENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)), 6022);
+
+/// Where a client's ssh asks the proxy to connect it to a host by name (ADR 0009).
+pub const SSH_CONNECT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 209, 0, 2)), 6023);
 
 /// Names become file names, so only a safe set of characters is allowed.
 pub fn check_name(name: &str) -> io::Result<()> {

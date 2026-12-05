@@ -21,6 +21,7 @@ const USAGE: &str = "usage:
   sudo kuroko-tun join                                   join again, e.g. after a reboot, with the invitation on stdin
   sudo kuroko-tun uninstall                              remove everything setup installed
   kuroko-tun daemon (--user <name> | --all)              started by the OS; not for direct use
+  kuroko-tun ssh-connect <host> <port>                   run by ssh (ProxyCommand); not for direct use
 
 --user <name> sends only that OS user's traffic through the proxy.
 --all sends the whole host's traffic through it, your own included.
@@ -144,6 +145,7 @@ async fn run() -> Result<(), String> {
         Some((&"daemon", rest)) => macos::daemon(parse_steer(rest)?.0).await,
         #[cfg(not(target_os = "macos"))]
         Some((&("setup" | "join" | "uninstall" | "daemon"), _)) => Err("kuroko-tun only supports macOS so far".into()),
+        Some((&"ssh-connect", [host, port])) => kuroko_tun::sshconnect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await,
         _ => Err(USAGE.into()),
     }
 }
