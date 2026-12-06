@@ -6,6 +6,27 @@ client の通信をすべて受け取り、宛先ごとに通すか拒否する�
 
 ## 動かし方
 
+[GitHub Release](https://github.com/ynny-github/kuroko/releases) から、使う側の実行ファイルを取ります。proxy のホストには `kuroko`、client のホストには `kuroko-client` を入れます。
+
+```sh
+# 例: Apple Silicon の Mac に proxy を入れる
+gh release download v0.1.0 -R ynny-github/kuroko -p 'kuroko-v0.1.0-aarch64-apple-darwin.tar.gz'
+gh attestation verify kuroko-v0.1.0-aarch64-apple-darwin.tar.gz -R ynny-github/kuroko   # このリポジトリの workflow で作られたことを確かめる
+tar xzf kuroko-v0.1.0-aarch64-apple-darwin.tar.gz && install -m 755 kuroko ~/.local/bin/
+```
+
+| ホスト | target |
+|---|---|
+| Mac(Apple Silicon) | `aarch64-apple-darwin` |
+| Linux(x86_64) | `x86_64-unknown-linux-musl` |
+| Linux(arm64) | `aarch64-unknown-linux-musl` |
+
+- Linux 版は静的にリンクしてあり、glibc の版によらず動きます。ただし `kuroko-client` の setup は、Debian 系(Ubuntu 24.04 で確認)の CA の登録(`update-ca-certificates`)と起動ファイル(`/etc/bash.bashrc`)、systemd、nftables を前提にしています。
+- Mac 版は署名していません。ブラウザで取ると Gatekeeper に止められるので、`gh` か `curl` で取るか、`xattr -d com.apple.quarantine kuroko` を実行してください。
+- `v` で始まるタグを push すると、`.github/workflows/release.yml` がテストし、ビルドして Release に置きます。
+
+ソースからビルドするときは次のとおりです。
+
 ```sh
 mise install
 mise exec -- cargo build --release
