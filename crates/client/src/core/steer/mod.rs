@@ -1,7 +1,14 @@
 //! Which of the host's traffic goes to the proxy, and how it is made to (`macos`).
 
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+// A private point-to-point pair for the TUN, the same on every OS.
+pub const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
+pub const PEER: &str = "10.209.0.2";
+pub const ADDRESS6: &str = "fd00:209::1";
 
 /// Which of the host's traffic goes to the proxy.
 #[derive(Clone, Debug, PartialEq)]

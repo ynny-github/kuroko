@@ -9,7 +9,7 @@ const USAGE: &str = "usage:
   kuroko serve <config.toml> [--log <file>]       run the proxy; --log writes to a file rotated by size
   kuroko invite <config.toml> <client> [address]  print a one-time invitation for <client>
   kuroko revoke <config.toml> <client>            end <client>'s membership
-  kuroko install <config.toml>                    run kuroko serve at login, as this user (macOS)
+  kuroko install <config.toml>                    run kuroko serve at login, as this user (macOS, Linux)
   kuroko uninstall                                stop running it at login
 
 State (the proxy's key, invitations, joined clients) lives in state/ next to the config.

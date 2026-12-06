@@ -16,7 +16,7 @@ Inside `proxy` and `client`:
 
 - The composition root is the only place that knows both `core` and every feature: `src/app.rs` in the proxy (the config file's shape and the wiring, in the library so tests and examples use it too), `src/main.rs` in the client. `src/main.rs` is otherwise just the command line.
 - `src/core/` is what every feature stands on. It does not know any feature.
-- `src/features/<feature>/` holds one feature: its code, its config section, its OS-specific parts (`macos.rs`), and its tests.
+- `src/features/<feature>/` holds one feature: its code, its config section, its OS-specific parts (`macos.rs`, `linux.rs`, or `unix.rs` when both share it), and its tests.
 
 ## Rules
 

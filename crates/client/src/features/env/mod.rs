@@ -1,6 +1,6 @@
 //! The environment the proxy hands out (ADR 0008), loaded by the steered users'
-//! shells and apps.
+//! shells, and on macOS their apps.
 
-#[cfg(target_os = "macos")]
-pub mod macos;
 pub mod shell;
+#[cfg(unix)]
+pub mod unix;

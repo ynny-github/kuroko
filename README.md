@@ -25,7 +25,7 @@ kuroko serve /path/to/kuroko.toml
 設定の `listen`(既定 `127.0.0.1:7000`)で、client からの TLS の接続を待ち受けます。
 proxy の鍵、招待、参加の記録は、設定ファイルの隣の `state/` に置きます。このフォルダーは proxy を動かすユーザーだけが読み書きできる権限(`chmod 700`)でなければなりません。
 
-ログインしたときに自動で動かすには、proxy を動かすユーザーで(`sudo` なしで)登録します。macOS では launchd のユーザーのエージェントになり、ログは `~/Library/Logs/kuroko.log` に出ます。ログは大きくなると `kuroko.log.1`、`kuroko.log.2` と送られ、それより古いものは消えます(`kuroko serve --log <file>` と同じ)。大きさと残す数は設定で変えられます。
+ログインしたときに自動で動かすには、proxy を動かすユーザーで(`sudo` なしで)登録します。macOS では launchd のユーザーのエージェントになり、ログは `~/Library/Logs/kuroko.log` に出ます。Linux では systemd のユーザーのサービス(`~/.config/systemd/user/kuroko.service`)になり、ログは `~/.local/state/kuroko/kuroko.log` に出ます。ログは大きくなると `kuroko.log.1`、`kuroko.log.2` と送られ、それより古いものは消えます(`kuroko serve --log <file>` と同じ)。大きさと残す数は設定で変えられます。
 
 ```toml
 [log]
@@ -39,8 +39,9 @@ kuroko uninstall                      # 止めて、登録を外す
 ```
 
 - 登録したときの `PATH` で動くので、`claude` や secret を読むコマンドは、登録したシェルで見つかるものが使われます。
-- 実行ファイルの場所を記録するので、kuroko を別の場所に入れ直したら登録し直してください。設定を変えたときは `launchctl kickstart -k gui/$(id -u)/kuroko.serve` で再起動します。
-- Linux と Windows にはまだ対応していません。
+- 実行ファイルの場所を記録するので、kuroko を別の場所に入れ直したら登録し直してください。設定を変えたときは、macOS では `launchctl kickstart -k gui/$(id -u)/kuroko.serve`、Linux では `systemctl --user restart kuroko` で再起動します。
+- Linux のユーザーのサービスは、ログアウトすると止まります。ログアウトしている間も動かすには `loginctl enable-linger` を実行します。
+- Windows にはまだ対応していません。
 
 ### client を参加させる
 
@@ -52,7 +53,7 @@ kuroko invite /path/to/kuroko.toml agent-mac [address]
 ```
 
 `[address]` は client から proxy に届くアドレスで、省略すると `listen` を使います。
-client の側では、どの通信を proxy に流すかを選んでセットアップします(今は macOS のみ)。招待は標準入力から渡します。コマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
+client の側では、どの通信を proxy に流すかを選んでセットアップします(macOS と Linux)。招待は標準入力から渡します。コマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
 
 ```sh
 # エージェントのユーザー(agent)の通信だけを流す
@@ -61,7 +62,7 @@ kuroko invite kuroko.toml agent-mac | sudo kuroko-tun setup --user agent
 # このホストの全通信を流す(警告と確認が出る。--yes で省ける)
 kuroko invite kuroko.toml agent-mac 192.168.64.1:7000 | sudo kuroko-tun setup --all
 
-# Mac の再起動の後など、参加し直すとき
+# 再起動の後など、参加し直すとき
 kuroko invite kuroko.toml agent-mac | sudo kuroko-tun join
 
 # やめるとき
@@ -72,8 +73,9 @@ sudo kuroko-tun uninstall
 
 `setup` は次を行います。
 
-- `kuroko-tun` を `/usr/local/libexec/kuroko-tun` に置き、launchd に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
-- pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
+- `kuroko-tun` を `/usr/local/libexec/kuroko-tun` に置き、macOS では launchd、Linux では systemd(`kuroko-tun.service`)に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
+- macOS では、pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
+- Linux では、nftables の `inet kuroko` テーブルで選んだ通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、選んだ通信は proxy を通らずに外へ出ます。`kuroko-tun` を再起動すると規則が戻ります。
 - 招待を、root だけが開けるソケット(`/var/run/kuroko-tun.sock`)で常駐の `kuroko-tun` に渡し、参加する。
 
 参加している間だけ、選んだ通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、選んだ通信は止まり、proxy を通らずに外へ出ることはありません。
@@ -83,10 +85,10 @@ sudo kuroko-tun uninstall
 - 最後の接続から 24 時間たった参加は無効になります。同じ名前で新しく参加すると、古いほうは無効になります。
 - 参加を取り消すと、接続中のものも数秒で切れ、その client の通信は止まります。
 - IPv4 と IPv6 の両方を proxy に流します。リンクローカル(`fe80::/10`)宛ての IPv6 は、TUN 越しに返事を受け取れないため拒否します。
-- 参加していない間の IPv6 はすぐ拒否されますが、IPv4 は時間切れで失敗します。
-- `--all` では、参加している間、ホストのすべてのネットワークサービスの名前解決サーバーを `10.209.0.2`(TUN の先)に向けます。元の設定は `/var/db/kuroko-tun.dns` に控え、`uninstall` で戻します。この設定は DHCP の更新やネットワークの切り替えでも保たれますが、`ipconfig set` のような低レベルの命令で設定し直すと外れます。
+- 参加していない間の IPv6 はすぐ拒否されますが、macOS の IPv4 は時間切れで失敗します。Linux ではどちらもすぐ拒否されます。
+- macOS の `--all` では、参加している間、ホストのすべてのネットワークサービスの名前解決サーバーを `10.209.0.2`(TUN の先)に向けます。元の設定は `/var/db/kuroko-tun.dns` に控え、`uninstall` で戻します。この設定は DHCP の更新やネットワークの切り替えでも保たれますが、`ipconfig set` のような低レベルの命令で設定し直すと外れます。
 - 入ってくる接続とその返事は、proxy を通さずそのまま通します。エージェントが待ち受けを開き、外からの接続への返事として情報を出すことは防げません。
-- `--user` では、名前解決は制御できません。macOS ではどのユーザーの名前解決も OS の共通のサービスが行うためです。拒否リストは接続の段階でだけ効き、名前を引くだけで情報を外へ出すことは防げません。名前解決まで制御するなら、エージェントを VM かコンテナに入れて `--all` を使ってください([ADR 0005](docs/adr/0005-user-mode-leaves-name-resolution-uncontrolled.md))。
+- `--user` では、名前解決は制御できません。macOS では OS の共通のサービスが、Ubuntu などでは systemd-resolved が、どのユーザーの名前解決も行うためです。拒否リストは接続の段階でだけ効き、名前を引くだけで情報を外へ出すことは防げません。名前解決まで制御するなら、エージェントを VM かコンテナに入れて `--all` を使ってください([ADR 0005](docs/adr/0005-user-mode-leaves-name-resolution-uncontrolled.md))。
 - `--all` は、proxy と同じホストでは使えません。proxy 自身の通信が TUN に戻ってしまうためです。また、招待のアドレスは IP で書く必要があります。参加するまで名前解決もできないためです。
 
 ```sh
@@ -130,7 +132,7 @@ deny = ["gist.github.com", "*.tracker.example"]
 | DNS(UDP の 53 番、宛先は問わない) | kuroko が答える。A には仮のアドレス(`198.18.0.0/15`)を、AAAA には仮のアドレス(`2001:2::/48`)を返す。どのポートでも許されない名前には「存在しない」を返す。それ以外の種類には空の答えを返す |
 | 仮のアドレスへの TCP / UDP | 対応するホスト名とポートを `[network]` で判定し、許されれば kuroko が自分で名前解決して中継する |
 | それ以外の IP への TCP / UDP | IP の範囲の `allow` に当てはまる場合だけ中継する |
-| ICMP | `--all` では外への ping を止める。`--user` では止められない(pf がユーザーを見分けられない) |
+| ICMP | 外への ping を止める。ただし macOS の `--user` では止められない(pf がユーザーを見分けられない) |
 
 - `*.example.com` はサブドメインだけに一致し、`example.com` 自体には一致しません。
 - IPv4 と IPv6 の両方を扱います。外へつなぐときは、名前解決の結果を返ってきた順に試します。
@@ -160,7 +162,7 @@ client 側のツールには、トークンとしてダミーの値を入れて�
 
 ### client に proxy の CA を信頼させる
 
-proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作られます。`kuroko-tun setup` と `join` は、参加したときに受け取った CA 証明書を、macOS のシステムのキーチェーンに信頼する証明書として登録します。`uninstall` で外します。
+proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作られます。`kuroko-tun setup` と `join` は、参加したときに受け取った CA 証明書を、macOS ではシステムのキーチェーンに、Linux では `/usr/local/share/ca-certificates/` に置いて `update-ca-certificates` で、信頼する証明書として登録します。`uninstall` で外します。Linux では `curl` など OpenSSL の証明書の束を読むツールも信頼します。
 
 - macOS は、この登録のときに画面で承認を求めます。`setup` と `join` は、デスクトップのセッションの端末から実行してください。ssh 越しなど、画面の操作ができない場所からは登録に失敗します(参加そのものは成功し、登録だけやり直しが要ります)。
 - システムのキーチェーンを使わないツールは、proxy の CA を信頼しません。macOS の `curl`、Node.js、Python の `requests` などです。これらは、規則を書いた宛先で証明書の検証に失敗します。ツールの接続先を `http://` にすれば、CA なしで使えます(上の平文の扱い)。ツールごとに CA を指定してもかまいません(`curl --cacert`、`NODE_EXTRA_CA_CERTS`、`REQUESTS_CA_BUNDLE` など)。

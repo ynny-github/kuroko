@@ -15,7 +15,8 @@ pub fn posix_script(vars: &[(String, String)], removed: &[String], path: &str) -
         r#"case $- in *i*)
   _kuroko_env() {{ [ -r {path} ] && . {path}; }}
   if [ -n "${{ZSH_VERSION-}}" ]; then
-    precmd_functions=(${{precmd_functions:#_kuroko_env}} _kuroko_env)
+    # Only zsh reads the array, and other shells must not even parse it (dash refuses the whole file).
+    eval 'precmd_functions=(${{precmd_functions:#_kuroko_env}} _kuroko_env)'
   else
     case ";${{PROMPT_COMMAND-}};" in *";_kuroko_env;"*) ;; *) PROMPT_COMMAND="_kuroko_env${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}" ;; esac
   fi

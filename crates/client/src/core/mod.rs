@@ -5,7 +5,6 @@ pub mod carrier;
 pub mod daemon;
 pub mod feature;
 pub mod join;
-#[cfg(target_os = "macos")]
 pub mod os;
 pub mod steer;
 pub mod tls;

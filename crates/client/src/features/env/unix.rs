@@ -1,10 +1,12 @@
-//! macOS: the environment as scripts for zsh, bash and fish, a line in the shells'
-//! startup files to load them, and launchd for apps.
+//! The environment as scripts for zsh, bash and fish, a line in the shells' startup
+//! files to load them, and on macOS launchd for apps.
 
 use super::shell;
 use crate::core::feature::Feature;
 use crate::core::join::Joined;
-use crate::core::os::{launchctl, run};
+#[cfg(target_os = "macos")]
+use crate::core::os::launchctl;
+use crate::core::os::run;
 use crate::core::steer::Steer;
 use std::fs;
 use std::io::Write;
@@ -16,9 +18,16 @@ const ENV_FISH: &str = "/etc/kuroko/env.fish";
 /// Whose environment it is and which names it set, to undo it later.
 const ENV_STATE: &str = "/etc/kuroko/state";
 /// Startup files that load env.sh: every zsh reads the first, bash's login shells the second.
-const SHELL_STARTUP: [&str; 2] = ["/etc/zshenv", "/etc/bashrc"];
+#[cfg(target_os = "macos")]
+const SHELL_STARTUP: &[&str] = &["/etc/zshenv", "/etc/bashrc"];
+/// Debian and Ubuntu: zsh's, interactive bash's, and login shells'.
+#[cfg(target_os = "linux")]
+const SHELL_STARTUP: &[&str] = &["/etc/zsh/zshenv", "/etc/bash.bashrc", "/etc/profile"];
 /// fish has no single file every user reads; with --all this one is.
+#[cfg(target_os = "macos")]
 const FISH_SYSTEM: &str = "/usr/local/share/fish/vendor_conf.d/kuroko.fish";
+#[cfg(target_os = "linux")]
+const FISH_SYSTEM: &str = "/etc/fish/conf.d/kuroko.fish";
 const HOOK_BEGIN: &str = "# kuroko-tun: begin";
 const HOOK_END: &str = "# kuroko-tun: end";
 
@@ -59,6 +68,10 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     let _ = fs::remove_file("/etc/kuroko/env"); // the single file of earlier versions
     let uid = user.as_ref().map(|(_, uid)| uid.as_str());
     for startup in SHELL_STARTUP {
+        // A shell that is not installed has no folder for its startup file.
+        if !std::path::Path::new(startup).parent().is_some_and(|dir| dir.exists()) {
+            continue;
+        }
         let text = fs::read_to_string(startup).unwrap_or_default();
         let loaded = format!("{}{}", without_hook(&text), loader(uid));
         if loaded != text
@@ -81,9 +94,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     }
     // Only apps started after this see them, as with any launchd variable.
     if let Some(uid) = &state.launchd {
-        for (name, value) in vars {
-            let _ = launchctl(&["asuser", uid, "/bin/launchctl", "setenv", name, value]);
-        }
+        set_gui_env(uid, vars);
     }
 }
 
@@ -132,19 +143,40 @@ fn as_user(name: &str, script: &str, input: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn set_gui_env(uid: &str, vars: &[(String, String)]) {
+    for (name, value) in vars {
+        let _ = launchctl(&["asuser", uid, "/bin/launchctl", "setenv", name, value]);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn unset_gui_env<'a>(uid: &str, names: impl Iterator<Item = &'a String>) {
     for name in names {
         let _ = launchctl(&["asuser", uid, "/bin/launchctl", "unsetenv", name]);
     }
 }
 
+// shortcut: Linux has no launchd; desktop apps get the variables only through a shell, set them in the user's systemd environment if apps need them
+#[cfg(target_os = "linux")]
+fn set_gui_env(_: &str, _: &[(String, String)]) {}
+
+#[cfg(target_os = "linux")]
+fn unset_gui_env<'a>(_: &str, _: impl Iterator<Item = &'a String>) {}
+
 /// The user whose apps get the variables: the steered one, or with --all whoever is at the screen.
+#[cfg(target_os = "macos")]
 fn gui_uid(steer: &Steer) -> Option<String> {
     let uid = match steer {
         Steer::User(name) => run("/usr/bin/id", &["-u", name]),
         Steer::All => run("/usr/bin/stat", &["-f", "%u", "/dev/console"]),
     };
     uid.ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
+}
+
+#[cfg(target_os = "linux")]
+fn gui_uid(_: &Steer) -> Option<String> {
+    None
 }
 
 /// What was applied, kept in ENV_STATE.
@@ -183,9 +215,9 @@ impl std::fmt::Display for EnvState {
 }
 
 /// The lines a startup file gets: with --user only that uid loads env.sh.
-/// zsh and bash both set UID themselves, so no command runs for other users.
 fn loader(uid: Option<&str>) -> String {
-    let only = uid.map(|uid| format!("[ \"${{UID-}}\" = {uid} ] && ")).unwrap_or_default();
+    // zsh and bash set UID themselves, so no command runs for other users; dash does not, and asks id.
+    let only = uid.map(|uid| format!("[ \"${{UID:-$(id -u)}}\" = {uid} ] && ")).unwrap_or_default();
     format!("{HOOK_BEGIN}\n{only}[ -r {ENV_SH} ] && . {ENV_SH}\n{HOOK_END}\n")
 }
 
@@ -211,7 +243,7 @@ mod tests {
     fn the_loader_is_added_once_and_removed_cleanly() {
         let mine = "export EDITOR=vi\n";
         let loaded = format!("{mine}{}", loader(Some("502")));
-        assert!(loaded.contains(r#"[ "${UID-}" = 502 ] && [ -r /etc/kuroko/env.sh ] && . /etc/kuroko/env.sh"#));
+        assert!(loaded.contains(r#"[ "${UID:-$(id -u)}" = 502 ] && [ -r /etc/kuroko/env.sh ] && . /etc/kuroko/env.sh"#));
         assert_eq!(without_hook(&loaded), mine);
         assert_eq!(format!("{}{}", without_hook(&loaded), loader(Some("502"))), loaded, "applying again changes nothing");
         assert!(loader(None).contains("\n[ -r /etc/kuroko/env.sh ] && . /etc/kuroko/env.sh\n"));
@@ -220,7 +252,10 @@ mod tests {
     fn the_loader_only_loads_for_its_uid() {
         let me = std::process::Command::new("/usr/bin/id").arg("-u").output().unwrap();
         let me = String::from_utf8(me.stdout).unwrap().trim().to_string();
-        for shell in ["/bin/zsh", "/bin/bash"] {
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"] {
+            if !std::path::Path::new(shell).exists() {
+                continue; // zsh is not on every Linux
+            }
             for (uid, expected) in [(me.as_str(), "loaded"), ("99999", "skipped")] {
                 let line = loader(Some(uid)).lines().nth(1).unwrap().replace(ENV_SH, "/dev/null");
                 let out = std::process::Command::new(shell).arg("-c").arg(format!("{line} && echo loaded || echo skipped")).output().unwrap();

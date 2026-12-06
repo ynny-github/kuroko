@@ -1,7 +1,7 @@
-//! macOS: a socket only the steered users can use, carried to the proxy's agent,
+//! A socket only the steered users can use, carried to the proxy's agent,
 //! and ssh's config making their ssh go through `ssh-connect`.
 
-use crate::core::daemon::macos::BIN;
+use crate::core::daemon::BIN;
 use crate::core::feature::Feature;
 use crate::core::os::run;
 use crate::core::steer::Steer;
@@ -80,7 +80,7 @@ fn serve_agent(steer: &Steer) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::steer::macos::PEER;
+    use crate::core::steer::PEER;
 
     #[test]
     fn ssh_goes_through_the_proxy_only_for_the_steered_users() {

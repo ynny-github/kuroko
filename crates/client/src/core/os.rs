@@ -1,4 +1,4 @@
-//! Running macOS's own tools.
+//! Running the OS's own tools.
 
 use std::process::Command;
 
@@ -10,6 +10,7 @@ pub fn run(program: &str, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+#[cfg(target_os = "macos")]
 pub fn launchctl(args: &[&str]) -> Result<(), String> {
     run("/bin/launchctl", args).map(|_| ())
 }

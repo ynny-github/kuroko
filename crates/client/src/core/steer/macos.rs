@@ -2,7 +2,7 @@
 //! the TUN; /etc/pf.conf is left alone. With --all the host's name resolution is
 //! pointed at the proxy too (ADR 0005).
 
-use super::Steer;
+use super::{ADDRESS6, PEER, Steer};
 use crate::core::os::run;
 use std::fs;
 use std::io::Write;
@@ -11,12 +11,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 const PF_TOKEN: &str = "/var/run/kuroko-tun.pf-token";
-pub const ANCHOR: &str = "com.apple/kuroko";
-// A private point-to-point pair for the interface.
-pub const ADDRESS: (u8, u8, u8, u8) = (10, 209, 0, 1);
-pub const PEER: &str = "10.209.0.2";
-// IPv6 packets reach the TUN only once it has an IPv6 address of its own (tested on 26.5).
-pub const ADDRESS6: &str = "fd00:209::1";
+const ANCHOR: &str = "com.apple/kuroko";
 /// Where --all points the host's name resolution: it is routed into the TUN, where the proxy answers.
 const RESOLVER: &str = PEER;
 const SAVED_DNS: &str = "/var/db/kuroko-tun.dns";
@@ -57,7 +52,7 @@ pub fn rules(steer: &Steer, tun: Option<&str>, proxy: Option<SocketAddr>) -> Str
     rules
 }
 
-pub fn pfctl(args: &[&str], input: Option<&str>) -> Result<String, String> {
+fn pfctl(args: &[&str], input: Option<&str>) -> Result<String, String> {
     let mut child = Command::new("/sbin/pfctl")
         .args(args)
         .stdin(Stdio::piped())
@@ -74,14 +69,14 @@ pub fn pfctl(args: &[&str], input: Option<&str>) -> Result<String, String> {
     Ok(text)
 }
 
-pub struct Pf {
+pub struct Steering {
     steer: Steer,
     lock: Mutex<()>,
 }
 
-impl Pf {
+impl Steering {
     /// Makes sure our anchor is evaluated, enables pf, and blocks steered traffic.
-    pub fn start(steer: Steer) -> Result<Pf, String> {
+    pub fn start(steer: Steer) -> Result<Steering, String> {
         let has_anchor = |rules: &str| rules.contains("anchor \"com.apple/*\"");
         if !has_anchor(&pfctl(&["-s", "rules"], None)?) {
             pfctl(&["-f", "/etc/pf.conf"], None)?;
@@ -94,7 +89,7 @@ impl Pf {
         if let Some(token) = enabled.lines().find_map(|line| line.strip_prefix("Token : ")) {
             fs::write(PF_TOKEN, token.trim()).map_err(|e| format!("{PF_TOKEN}: {e}"))?;
         }
-        let pf = Pf { steer, lock: Mutex::new(()) };
+        let pf = Steering { steer, lock: Mutex::new(()) };
         pf.set(None, None)?;
         Ok(pf)
     }
@@ -105,8 +100,28 @@ impl Pf {
     }
 }
 
+/// Gives the TUN its IPv6 address: IPv6 packets reach it only then (tested on 26.5).
+pub fn tun_ready(name: &str) -> Result<(), String> {
+    run("/sbin/ifconfig", &[name, "inet6", ADDRESS6, "prefixlen", "64"]).map(|_| ())
+}
+
+/// At setup. Name lookups go out from a shared system service, so only --all can steer them (ADR 0005).
+pub fn prepare(steer: &Steer) -> Result<(), String> {
+    match steer {
+        Steer::All => point_dns_at_proxy(),
+        Steer::User(_) => restore_dns(),
+    }
+}
+
+/// At uninstall: our rules go, and pf and name resolution are as they were.
+pub fn release() -> Result<(), String> {
+    pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
+    release_pf();
+    restore_dns()
+}
+
 /// Drops the pf reference a previous run took, so pf goes back to how it was.
-pub fn release_pf() {
+fn release_pf() {
     if let Ok(token) = fs::read_to_string(PF_TOKEN) {
         let _ = pfctl(&["-X", token.trim()], None);
         let _ = fs::remove_file(PF_TOKEN);
@@ -123,7 +138,7 @@ fn network_services() -> Result<Vec<String>, String> {
 /// --all: sends the host's name resolution to the proxy. The previous servers are
 /// saved once, so a second setup does not save our own setting as the original.
 /// The setting overrides what DHCP hands out, and stays across reboots until uninstall.
-pub fn point_dns_at_proxy() -> Result<(), String> {
+fn point_dns_at_proxy() -> Result<(), String> {
     let services = network_services()?;
     if !std::path::Path::new(SAVED_DNS).exists() {
         let mut saved = String::new();
@@ -140,7 +155,7 @@ pub fn point_dns_at_proxy() -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore_dns() -> Result<(), String> {
+fn restore_dns() -> Result<(), String> {
     let Ok(saved) = fs::read_to_string(SAVED_DNS) else { return Ok(()) };
     for line in saved.lines() {
         let Some((service, servers)) = line.split_once('\t') else { continue };

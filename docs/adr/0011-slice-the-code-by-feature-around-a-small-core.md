@@ -4,7 +4,7 @@ proxy と client の crate は、それぞれ `core/` と `features/<機能>/` �
 
 依存は「組み立て → features → core」の一方通行にする。core は機能を知らない。core が機能を呼ぶところは、core が口(trait)を定義し、機能がそれを実装し、組み立てるところで差し込む。組み立ては、proxy では `src/app.rs`(結合テストや例も同じ組み立てを使うので、ライブラリの中に置く)、client では `src/main.rs` が行う。機能どうしも直接は依存せず、core の口を通す。shared の crate は、どこからでも使える末端のライブラリとし、両側の約束(やりとりの形式、定数、入力だけで決まる関数)だけを置き、振る舞いは置かない。shared のモジュールは、約束が属する機能の名前にする。
 
-各機能は自分の設定の節の型を持ち、設定ファイル全体の型は組み立てるところで各節を並べて作る。OS ごとの処理は、その機能の中(`features/<機能>/macos.rs`)と、`core/steer/macos.rs` に置く。
+各機能は自分の設定の節の型を持ち、設定ファイル全体の型は組み立てるところで各節を並べて作る。OS ごとの処理は、その機能の中(`features/<機能>/macos.rs`、`linux.rs`、両方に共通なら `unix.rs`)と、`core/steer/` や `core/daemon/` の同じ名前のファイルに置く。
 
 元にした考え方は、マイクロカーネル(小さな本体にプラグインを差し込む)、Vertical Slice Architecture(層ではなく機能でまとめる)、Ports and Adapters と依存性逆転(内側が口を定義し、外側が実装する)、Composition Root(組み立ては入口の 1 か所)である。同じ層のスライスどうしが互いを使わない決まりは、Feature-Sliced Design と同じである。
 
