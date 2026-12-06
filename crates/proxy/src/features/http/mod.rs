@@ -118,16 +118,30 @@ pub struct RuleConfig {
     pub header: String,
     pub value: String,
     pub secret: SecretSource,
+    /// A variable clients get holding a dummy, for tools that need a key to send.
+    pub dummy: Option<String>,
+    /// For tools that check the key's form: the dummy starts with this.
+    pub dummy_prefix: Option<String>,
 }
 
 impl RuleConfig {
     /// Reads the secret now: one that cannot be read stops the proxy at startup.
-    pub fn rule(&self) -> Result<Rule, String> {
+    /// The secret comes back too, so the caller can make sure no client gets it.
+    pub fn rule(&self) -> Result<(Rule, String), String> {
         if !self.value.contains("{secret}") {
             return Err(format!("http rule for {}: value must contain {{secret}}", self.host));
         }
         let secret = self.secret.read().map_err(|e| format!("http rule for {}: {e}", self.host))?;
-        Rule::fixed(&self.host, &self.header, &self.value.replace("{secret}", &secret))
+        Ok((Rule::fixed(&self.host, &self.header, &self.value.replace("{secret}", &secret))?, secret))
+    }
+
+    /// The dummy variable: the value is made here, so a real key cannot be written into it.
+    pub fn dummy(&self) -> Result<Option<(String, String)>, String> {
+        match (&self.dummy, &self.dummy_prefix) {
+            (None, None) => Ok(None),
+            (None, Some(_)) => Err(format!("http rule for {}: dummy_prefix needs dummy", self.host)),
+            (Some(name), prefix) => Ok(Some((name.clone(), format!("{}kuroko-dummy", prefix.as_deref().unwrap_or(""))))),
+        }
     }
 }
 
@@ -342,19 +356,34 @@ mod tests {
             header: "Authorization".into(),
             value: value.into(),
             secret: SecretSource::Command(vec!["printf".into(), secret.into()]),
+            dummy: None,
+            dummy_prefix: None,
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn rules_are_checked_at_startup() {
-        let ok = rule("Bearer {secret}", "tok\\n").rule().unwrap();
+        let (ok, secret) = rule("Bearer {secret}", "tok\\n").rule().unwrap();
         assert_eq!(ok.value.value().unwrap(), "Bearer tok");
+        assert_eq!(secret, "tok");
         assert!(rule("Bearer tok", "x").rule().is_err(), "value without {{secret}}");
         assert!(rule("{secret}", "a\\nX-Evil: 1").rule().is_err(), "a line break would start a header");
         let mut bad = rule("{secret}", "x");
         bad.header = "Bad Header".into();
         assert!(bad.rule().is_err());
+    }
+
+    #[test]
+    fn the_dummy_is_made_by_kuroko() {
+        let mut r = rule("{secret}", "x");
+        assert_eq!(r.dummy(), Ok(None));
+        r.dummy_prefix = Some("sk-".into());
+        assert!(r.dummy().is_err(), "a prefix without a variable is a mistake");
+        r.dummy = Some("OPENAI_API_KEY".into());
+        assert_eq!(r.dummy(), Ok(Some(("OPENAI_API_KEY".into(), "sk-kuroko-dummy".into()))));
+        r.dummy_prefix = None;
+        assert_eq!(r.dummy().unwrap().unwrap().1, "kuroko-dummy");
     }
 
     #[test]

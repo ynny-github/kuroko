@@ -160,6 +160,28 @@ client 側のツールには、トークンとしてダミーの値を入れて�
 - 扱うのは HTTP/1.1 だけです。HTTP/2 しか話さないもの(gRPC など)は、規則を書いた宛先では失敗します。WebSocket などのプロトコルの切り替えにも対応していません。
 - 規則のない宛先は、今までどおり中身に触れずに中継します。
 
+### client のツールに環境変数を渡す
+
+app(下の `claude-code`、`github`)のないツールには、設定で環境変数を足せます。client は接続するたびに受け取り、シェルの環境に入れます。
+
+```toml
+[[http]]
+host = "api.openai.com"
+header = "Authorization"
+value = "Bearer {secret}"
+secret.command = ["op", "read", "op://dev/openai/key"]
+dummy = "OPENAI_API_KEY"   # client には OPENAI_API_KEY=kuroko-dummy が届く
+dummy_prefix = "sk-"       # 省略可。キーの形を確かめるツール向け(sk-kuroko-dummy になる)
+
+[env]
+OPENAI_BASE_URL = "https://api.openai.com/v1"
+```
+
+- ツールが送るためだけのキーは、規則の `dummy` に名前だけを書きます。値は kuroko が作り、本物は proxy が上書きします。
+- `[env]` には、接続先やリージョンのように値がそのまま使われる設定を書きます。secret は書かないでください。`[[http]]` の secret を含む値があると、kuroko は起動しません。
+- 同じ名前を app、`dummy`、`[env]` のうち 2 か所から設定すると、kuroko は起動しません。`PATH` や `LD_*` など、シェルや実行に関わる名前は設定できません。
+- 値を変えたときは proxy を再起動します。client は接続し直したときに受け取り、開いているシェルでは次のコマンドから効きます。
+
 ### client に proxy の CA を信頼させる
 
 proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作られます。`kuroko-tun setup` と `join` は、参加したときに受け取った CA 証明書を、macOS ではシステムのキーチェーンに、Linux では `/usr/local/share/ca-certificates/` に置いて `update-ca-certificates` で、信頼する証明書として登録します。`uninstall` で外します。Linux では `curl` など OpenSSL の証明書の束を読むツールも信頼します。

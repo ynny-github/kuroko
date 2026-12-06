@@ -7,6 +7,7 @@ use crate::core::serve::Setup;
 use crate::core::state::State;
 use crate::features::{apps, http, join, network, service, ssh};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -33,6 +34,10 @@ pub struct Config {
     #[serde(rename = "claude-code")]
     pub claude_code: Option<apps::claude_code::Config>,
     pub github: Option<apps::github::Config>,
+    /// Plain settings for tools no app covers, sent to clients as written. Never
+    /// secrets: a dummy for a key belongs on its http rule.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 impl std::str::FromStr for Config {
@@ -59,16 +64,29 @@ pub fn rules(config: &Config, ca: Option<Arc<http::Ca>>) -> io::Result<Rules> {
     if let Some(app) = &config.github {
         found.push(apps::github::app(app).map_err(io::Error::other)?);
     }
-    let mut inserted: Vec<Rule> = config.http.iter().map(http::RuleConfig::rule).collect::<Result<_, _>>().map_err(io::Error::other)?;
+    let (mut inserted, mut secrets) = (Vec::<Rule>::new(), Vec::new());
     let mut env: Vec<(String, String)> = Vec::new();
+    for http in &config.http {
+        let (rule, secret) = http.rule().map_err(io::Error::other)?;
+        inserted.push(rule);
+        secrets.push(secret);
+        env.extend(http.dummy().map_err(io::Error::other)?);
+    }
     for app in found {
         inserted.extend(app.rules);
         env.extend(app.env);
     }
+    for (name, value) in &config.env {
+        // Catches a key pasted into the wrong place; a secret written by hand gets past it.
+        if secrets.iter().any(|secret| !secret.is_empty() && value.contains(secret.as_str())) {
+            return Err(io::Error::other(format!("env {name}: the value holds an http rule's secret")));
+        }
+        env.push((name.clone(), value.clone()));
+    }
     for (i, (name, value)) in env.iter().enumerate() {
         kuroko_shared::env::check(name, value).map_err(io::Error::other)?;
         if env[..i].iter().any(|(other, _)| other == name) {
-            return Err(io::Error::other(format!("{name} is set by two apps")));
+            return Err(io::Error::other(format!("{name} is set twice (apps, http dummies, [env])")));
         }
     }
 
@@ -141,5 +159,18 @@ mod tests {
         let made = rules(&config, Some(ca)).unwrap();
         assert_eq!(made.plugins.interceptors.len(), 1);
         assert_eq!(made.plugins.endpoints.len(), 2, "the ssh agent and named connections");
+    }
+
+    #[test]
+    fn clients_get_http_dummies_and_plain_settings() {
+        let http = "[[http]]\nhost = \"a.example\"\nheader = \"A\"\nvalue = \"{secret}\"\nsecret.command = [\"printf\", \"s3cret\"]\ndummy = \"A_KEY\"\ndummy_prefix = \"sk-\"\n";
+        let (cert, key) = http::Ca::generate();
+        let ca = Arc::new(http::Ca::new(&cert, &key).unwrap());
+        let made = |text: &str| rules(&text.parse::<Config>().unwrap(), Some(ca.clone()));
+        let env = made(&format!("{http}[env]\nA_URL = \"https://a.example/v1\"")).unwrap().env;
+        assert_eq!(env, [("A_KEY".into(), "sk-kuroko-dummy".into()), ("A_URL".into(), "https://a.example/v1".into())]);
+        assert!(made(&format!("{http}[env]\nA_KEY = \"x\"")).is_err(), "set twice");
+        assert!(made(&format!("{http}[env]\nB = \"Bearer s3cret\"")).is_err(), "a secret must not reach clients");
+        assert!(made("[env]\nPATH = \"/tmp\"").is_err(), "the shared check applies");
     }
 }
