@@ -1200,12 +1200,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kuroko-client"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "kuroko-shared",
+ "rustls",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tun",
+]
+
+[[package]]
 name = "kuroko-integration-tests"
 version = "0.1.0"
 dependencies = [
  "kuroko",
+ "kuroko-client",
  "kuroko-shared",
- "kuroko-tun",
  "tokio",
 ]
 
@@ -1218,19 +1231,6 @@ dependencies = [
  "rustls",
  "sha2",
  "tokio",
-]
-
-[[package]]
-name = "kuroko-tun"
-version = "0.1.0"
-dependencies = [
- "futures",
- "kuroko-shared",
- "rustls",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tun",
 ]
 
 [[package]]

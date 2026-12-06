@@ -10,11 +10,11 @@ use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-const PF_TOKEN: &str = "/var/run/kuroko-tun.pf-token";
+const PF_TOKEN: &str = "/var/run/kuroko-client.pf-token";
 const ANCHOR: &str = "com.apple/kuroko";
 /// Where --all points the host's name resolution: it is routed into the TUN, where the proxy answers.
 const RESOLVER: &str = PEER;
-const SAVED_DNS: &str = "/var/db/kuroko-tun.dns";
+const SAVED_DNS: &str = "/var/db/kuroko-client.dns";
 
 /// The pf rules for one state of the carrier. Steered traffic is blocked unless
 /// the carrier has joined (`tun` is set), so nothing leaks while it is down.

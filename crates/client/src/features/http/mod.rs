@@ -28,7 +28,7 @@ impl Feature for Http {
 
     fn connected(&self, _: &Steer, joined: &Joined, _: &[(String, String)]) {
         if let Err(e) = fs::create_dir_all("/etc/kuroko").and_then(|_| fs::write(CA_FILE, &joined.ca_pem)) {
-            eprintln!("kuroko-tun: {CA_FILE}: {e}");
+            eprintln!("kuroko-client: {CA_FILE}: {e}");
         }
     }
 

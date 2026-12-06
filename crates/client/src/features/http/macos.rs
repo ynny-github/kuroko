@@ -5,7 +5,7 @@ use crate::core::os::run;
 use std::fs;
 
 /// The proxy's CA as last trusted, to tell whether it changed and to untrust it later.
-const TRUSTED_CA: &str = "/var/db/kuroko-tun-ca.pem";
+const TRUSTED_CA: &str = "/var/db/kuroko-client-ca.pem";
 const SYSTEM_KEYCHAIN: &str = "/Library/Keychains/System.keychain";
 /// Makes the system trust the proxy's CA, replacing one trusted before.
 pub fn trust_ca(pem: &str) -> Result<(), String> {

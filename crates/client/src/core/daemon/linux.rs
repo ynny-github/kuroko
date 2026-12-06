@@ -5,9 +5,9 @@ use crate::core::os::run;
 use crate::core::steer::Steer;
 use std::fs;
 
-const UNIT: &str = "kuroko-tun.service";
-const UNIT_FILE: &str = "/etc/systemd/system/kuroko-tun.service";
-pub const LOG_HINT: &str = "journalctl -u kuroko-tun";
+const UNIT: &str = "kuroko-client.service";
+const UNIT_FILE: &str = "/etc/systemd/system/kuroko-client.service";
+pub const LOG_HINT: &str = "journalctl -u kuroko-client";
 
 pub fn install(steer: &Steer) -> Result<(), String> {
     fs::write(UNIT_FILE, unit(steer)).map_err(|e| format!("{UNIT_FILE}: {e}"))?;
@@ -30,7 +30,7 @@ fn unit(steer: &Steer) -> String {
     };
     format!(
         "[Unit]\n\
-         Description=kuroko-tun: carries steered traffic to the kuroko proxy\n\
+         Description=kuroko-client: carries steered traffic to the kuroko proxy\n\
          # Up before the network is, so steered traffic is blocked rather than let out (ADR 0004).\n\
          Before=network-pre.target\n\
          Wants=network-pre.target\n\n\
@@ -49,7 +49,7 @@ mod tests {
     #[test]
     fn the_unit_runs_the_installed_binary_as_a_daemon() {
         let u = unit(&Steer::User("agent".into()));
-        assert!(u.contains("ExecStart=/usr/local/libexec/kuroko-tun daemon --user agent"));
+        assert!(u.contains("ExecStart=/usr/local/libexec/kuroko-client daemon --user agent"));
         assert!(unit(&Steer::All).contains("daemon --all"));
         assert!(u.contains("Before=network-pre.target"));
     }

@@ -45,7 +45,7 @@ fn ssh_config(steer: &Steer) -> String {
         Steer::User(name) => format!("localuser {name}"),
         Steer::All => "all".to_string(),
     };
-    format!("# Written by kuroko-tun.\nMatch {who}\n  ProxyCommand {BIN} ssh-connect %h %p\n")
+    format!("# Written by kuroko-client.\nMatch {who}\n  ProxyCommand {BIN} ssh-connect %h %p\n")
 }
 
 /// Opens the ssh-agent socket for the steered users and carries each connection
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn ssh_goes_through_the_proxy_only_for_the_steered_users() {
-        assert_eq!(ssh_config(&Steer::User("agent".into())), "# Written by kuroko-tun.\nMatch localuser agent\n  ProxyCommand /usr/local/libexec/kuroko-tun ssh-connect %h %p\n");
+        assert_eq!(ssh_config(&Steer::User("agent".into())), "# Written by kuroko-client.\nMatch localuser agent\n  ProxyCommand /usr/local/libexec/kuroko-client ssh-connect %h %p\n");
         assert!(ssh_config(&Steer::All).contains("Match all\n"));
     }
     #[test]

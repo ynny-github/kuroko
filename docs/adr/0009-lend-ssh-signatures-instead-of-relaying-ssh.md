@@ -4,9 +4,9 @@ SSH の secret(秘密鍵)は proxy が持ち、client には ssh-agent として
 
 署名した値は、client の中の攻撃者が外へ持ち出せば、その鍵を信頼しているどのホストへのログインにも使える。署名はどのホスト向けかを問わないからである。そこで、鍵が使える範囲は鍵を登録する場所で決める。client 専用の鍵を作り、client に入らせたいホストにだけ登録する。proxy は接続先を確かめずに署名するが、署名するのは SSH のログインのデータだけで、ほかのデータ(コミットやファイル)には署名しない。鍵の追加、削除、ロック、転送された agent からの署名も断る。
 
-その上で、client の ssh が接続できる先を、proxy の宛先の規則(`[network]`、ADR 0010)で、名前とポートによって絞る。鍵の登録を誤ったときの備えである。SSH にはホスト名が流れないので、`kuroko-tun` は流し分けたユーザーの ssh に `ProxyCommand` で `kuroko-tun ssh-connect %h %p` を使わせ、接続先の名前を proxy に伝える。proxy は規則が許す名前だけを自分で名前解決してつなぎ、あとはバイトをそのまま中継する。この道を通らない、IP を指定した直接の接続は、ほかの TCP と同じく IP の範囲の `allow` になければ拒否する。
+その上で、client の ssh が接続できる先を、proxy の宛先の規則(`[network]`、ADR 0010)で、名前とポートによって絞る。鍵の登録を誤ったときの備えである。SSH にはホスト名が流れないので、`kuroko-client` は流し分けたユーザーの ssh に `ProxyCommand` で `kuroko-client ssh-connect %h %p` を使わせ、接続先の名前を proxy に伝える。proxy は規則が許す名前だけを自分で名前解決してつなぎ、あとはバイトをそのまま中継する。この道を通らない、IP を指定した直接の接続は、ほかの TCP と同じく IP の範囲の `allow` になければ拒否する。
 
-署名の依頼と名前での接続は、どちらも client の TUN の向こう側の決まったアドレスへの TCP で運び、router がその client の設定で答える。`kuroko-tun` は client のユーザーだけが使える Unix ソケットを ssh-agent として作り、`SSH_AUTH_SOCK` をそこに向ける(ADR 0008 の環境変数)。`ProxyCommand` はシステムの ssh の設定(`/etc/ssh/ssh_config.d/`)に置く。
+署名の依頼と名前での接続は、どちらも client の TUN の向こう側の決まったアドレスへの TCP で運び、router がその client の設定で答える。`kuroko-client` は client のユーザーだけが使える Unix ソケットを ssh-agent として作り、`SSH_AUTH_SOCK` をそこに向ける(ADR 0008 の環境変数)。`ProxyCommand` はシステムの ssh の設定(`/etc/ssh/ssh_config.d/`)に置く。
 
 ## Considered Options
 

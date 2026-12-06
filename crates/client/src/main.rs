@@ -3,23 +3,23 @@
 //! proxy with a one-time invitation, and carries the TUN's packets there. Its
 //! key exists only in memory: after the carrier restarts, invite it again.
 //!
-//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-tun setup --user agent
-//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-tun join     (after a reboot)
+//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-client setup --user agent
+//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-client join     (after a reboot)
 
 use kuroko_shared::join::Invitation;
-use kuroko_tun::core::daemon;
-use kuroko_tun::core::feature::Feature;
-use kuroko_tun::core::steer::parse_steer;
+use kuroko_client::core::daemon;
+use kuroko_client::core::feature::Feature;
+use kuroko_client::core::steer::parse_steer;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage:
-  sudo kuroko-tun setup (--user <name> | --all [--yes])  install, then join with the invitation on stdin
-  sudo kuroko-tun join                                   join again, e.g. after a reboot, with the invitation on stdin
-  sudo kuroko-tun uninstall                              remove everything setup installed
-  kuroko-tun daemon (--user <name> | --all)              started by the OS; not for direct use
-  kuroko-tun ssh-connect <host> <port>                   run by ssh (ProxyCommand); not for direct use
+  sudo kuroko-client setup (--user <name> | --all [--yes])  install, then join with the invitation on stdin
+  sudo kuroko-client join                                   join again, e.g. after a reboot, with the invitation on stdin
+  sudo kuroko-client uninstall                              remove everything setup installed
+  kuroko-client daemon (--user <name> | --all)              started by the OS; not for direct use
+  kuroko-client ssh-connect <host> <port>                   run by ssh (ProxyCommand); not for direct use
 
 --user <name> sends only that OS user's traffic through the proxy.
 --all sends the whole host's traffic through it, your own included.
@@ -38,7 +38,7 @@ pub fn read_invitation() -> Result<Invitation, String> {
 
 /// The composition root (ADR 0011): every feature the daemon and its commands call on.
 fn features() -> Arc<Vec<Arc<dyn Feature>>> {
-    use kuroko_tun::features::{env, http, ssh};
+    use kuroko_client::features::{env, http, ssh};
     // http writes the CA's file before env loads the variables that point at it.
     Arc::new(vec![Arc::new(http::Http), Arc::new(ssh::unix::Ssh), Arc::new(env::unix::Env)])
 }
@@ -56,7 +56,7 @@ async fn run() -> Result<(), String> {
         Some((&"uninstall", [])) => daemon::uninstall(&features()),
         Some((&"daemon", rest)) => daemon::daemon(steer(rest)?.0, features()).await,
         Some((&"ssh-connect", [host, port])) => {
-            kuroko_tun::features::ssh::connect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await
+            kuroko_client::features::ssh::connect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await
         }
         _ => Err(USAGE.into()),
     }

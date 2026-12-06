@@ -37,7 +37,7 @@ pub type Features = Arc<Vec<Arc<dyn Feature>>>;
 /// Tells every feature the carrier has connected, with the whole environment.
 pub fn connected(features: &[Arc<dyn Feature>], steer: &Steer, joined: &Joined) {
     for reason in &joined.rejected_env {
-        eprintln!("kuroko-tun: ignored an environment variable from the proxy: {reason}");
+        eprintln!("kuroko-client: ignored an environment variable from the proxy: {reason}");
     }
     let mut env = joined.env.clone();
     for feature in features {

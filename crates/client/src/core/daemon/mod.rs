@@ -34,9 +34,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 
-pub const BIN: &str = "/usr/local/libexec/kuroko-tun";
+pub const BIN: &str = "/usr/local/libexec/kuroko-client";
 /// Only root can open it, so only root can hand the carrier an invitation.
-const SOCKET: &str = "/var/run/kuroko-tun.sock";
+const SOCKET: &str = "/var/run/kuroko-client.sock";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 type TunFramed = tokio_util::codec::Framed<tun::AsyncDevice, tun::TunPacketCodec>;
@@ -55,7 +55,7 @@ pub async fn daemon(steer: Steer, features: Features) -> Result<(), String> {
     let _ = fs::remove_file(SOCKET);
     let listener = UnixListener::bind(SOCKET).map_err(|e| format!("{SOCKET}: {e}"))?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
-    eprintln!("kuroko-tun: {tun_name} ready, waiting for an invitation on {SOCKET}");
+    eprintln!("kuroko-client: {tun_name} ready, waiting for an invitation on {SOCKET}");
     for feature in features.iter() {
         feature.start(&steer)?;
     }
@@ -139,23 +139,23 @@ async fn start(
         loop {
             if let Some(live) = stream.take() {
                 let lost = carry(live, &mut to_tun, &mut from_tun).await;
-                eprintln!("kuroko-tun: connection to the proxy lost: {lost}");
+                eprintln!("kuroko-client: connection to the proxy lost: {lost}");
                 wait = Duration::from_secs(1);
             }
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(RETRY_MAX);
             match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Resume).await {
                 Ok((live, joined)) => {
-                    eprintln!("kuroko-tun: reconnected");
+                    eprintln!("kuroko-client: reconnected");
                     connected(&features, &steer, &joined);
                     stream = Some(live);
                 }
                 Err(JoinError::Refused(reason)) => {
-                    eprintln!("kuroko-tun: the proxy refused: {reason}; blocking until invited again");
+                    eprintln!("kuroko-client: the proxy refused: {reason}; blocking until invited again");
                     let _ = pf.set(None, None);
                     return;
                 }
-                Err(e) => eprintln!("kuroko-tun: reconnecting in {}s: {e}", wait.as_secs()),
+                Err(e) => eprintln!("kuroko-client: reconnecting in {}s: {e}", wait.as_secs()),
             }
         }
     });
@@ -164,7 +164,7 @@ async fn start(
 
 /// Hands an invitation to the running carrier and reports what happened.
 pub async fn join(invitation: Invitation, features: &[Arc<dyn Feature>]) -> Result<(), String> {
-    let conn = UnixStream::connect(SOCKET).await.map_err(|e| format!("{SOCKET}: {e} (is kuroko-tun set up, and are you root?)"))?;
+    let conn = UnixStream::connect(SOCKET).await.map_err(|e| format!("{SOCKET}: {e} (is kuroko-client set up, and are you root?)"))?;
     let (read, mut write) = conn.into_split();
     write.write_all(format!("{invitation}\n").as_bytes()).await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
@@ -179,7 +179,7 @@ pub async fn join(invitation: Invitation, features: &[Arc<dyn Feature>]) -> Resu
             features.iter().try_for_each(|feature| feature.joined_here(&joined))
         }
         Some(("error", reason)) => Err(reason.to_string()),
-        _ => Err(format!("no answer from kuroko-tun; see {}", service::LOG_HINT)),
+        _ => Err(format!("no answer from kuroko-client; see {}", service::LOG_HINT)),
     }
 }
 
@@ -211,7 +211,7 @@ pub async fn setup(steer: Steer, yes: bool, invitation: impl FnOnce() -> Result<
         Steer::All => {
             eprintln!(
                 "warning: --all sends every user's traffic on this host through the proxy, including your own.\n\
-                 Until kuroko-tun has joined, after every reboot for example, the whole host cannot reach the network."
+                 Until kuroko-client has joined, after every reboot for example, the whole host cannot reach the network."
             );
             if !yes && !confirm("continue?") {
                 return Err("cancelled; pass --yes to skip this question".into());
@@ -234,7 +234,7 @@ pub async fn setup(steer: Steer, yes: bool, invitation: impl FnOnce() -> Result<
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    Err(format!("kuroko-tun did not start; see {}", service::LOG_HINT))
+    Err(format!("kuroko-client did not start; see {}", service::LOG_HINT))
 }
 
 pub fn uninstall(features: &[Arc<dyn Feature>]) -> Result<(), String> {
@@ -247,6 +247,6 @@ pub fn uninstall(features: &[Arc<dyn Feature>]) -> Result<(), String> {
     for path in [BIN, SOCKET] {
         let _ = fs::remove_file(path);
     }
-    eprintln!("removed kuroko-tun; the steered traffic now goes out directly");
+    eprintln!("removed kuroko-client; the steered traffic now goes out directly");
     Ok(())
 }

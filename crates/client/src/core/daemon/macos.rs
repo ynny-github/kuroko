@@ -6,9 +6,9 @@ use crate::core::steer::Steer;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
-const LABEL: &str = "kuroko.tun";
-const PLIST: &str = "/Library/LaunchDaemons/kuroko.tun.plist";
-const LOG: &str = "/var/log/kuroko-tun.log";
+const LABEL: &str = "kuroko.client";
+const PLIST: &str = "/Library/LaunchDaemons/kuroko.client.plist";
+const LOG: &str = "/var/log/kuroko-client.log";
 pub const LOG_HINT: &str = LOG;
 
 pub fn install(steer: &Steer) -> Result<(), String> {
@@ -52,7 +52,7 @@ mod tests {
     #[test]
     fn plist_runs_the_installed_binary_as_a_daemon() {
         let p = plist(&Steer::User("agent".into()));
-        assert!(p.contains("<string>/usr/local/libexec/kuroko-tun</string><string>daemon</string><string>--user</string><string>agent</string>"));
+        assert!(p.contains("<string>/usr/local/libexec/kuroko-client</string><string>daemon</string><string>--user</string><string>agent</string>"));
         assert!(plist(&Steer::All).contains("<string>daemon</string><string>--all</string>"));
     }
 }

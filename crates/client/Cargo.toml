@@ -1,5 +1,5 @@
 [package]
-name = "kuroko-tun"
+name = "kuroko-client"
 description = "The client's carrier: steers a host's traffic into a TUN and on to the proxy"
 version.workspace = true
 edition.workspace = true

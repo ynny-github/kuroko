@@ -9,7 +9,7 @@ edition = "2024"
 [workspace.dependencies]
 kuroko-shared = { path = "crates/shared" }
 kuroko = { path = "crates/proxy" }
-kuroko-tun = { path = "crates/client" }
+kuroko-client = { path = "crates/client" }
 data-encoding = "2.11.1"
 futures = "0.3.34"
 hyper = { version = "1.13.0", features = ["http1", "server", "client"] }

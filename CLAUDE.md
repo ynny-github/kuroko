@@ -8,7 +8,7 @@ domain words and `docs/adr/` for decisions; `README.md` is the user guide (Japan
 ```
 crates/shared/   kuroko-shared: contracts both sides keep (formats, constants, pure functions)
 crates/proxy/    kuroko: the proxy
-crates/client/   kuroko-tun: the client's carrier
+crates/client/   kuroko-client: the client's carrier
 crates/integration-tests/  tests that need both sides, and the architecture test
 ```
 

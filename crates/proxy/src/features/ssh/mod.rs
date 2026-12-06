@@ -1,5 +1,5 @@
 //! SSH (ADR 0009): an agent that lends signatures for the client's own key, and
-//! connections by name, which ssh asks for through `kuroko-tun ssh-connect`.
+//! connections by name, which ssh asks for through `kuroko-client ssh-connect`.
 //! Both are served at fixed addresses across the client's TUN.
 
 pub mod agent;

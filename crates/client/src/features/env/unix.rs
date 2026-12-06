@@ -28,8 +28,8 @@ const SHELL_STARTUP: &[&str] = &["/etc/zsh/zshenv", "/etc/bash.bashrc", "/etc/pr
 const FISH_SYSTEM: &str = "/usr/local/share/fish/vendor_conf.d/kuroko.fish";
 #[cfg(target_os = "linux")]
 const FISH_SYSTEM: &str = "/etc/fish/conf.d/kuroko.fish";
-const HOOK_BEGIN: &str = "# kuroko-tun: begin";
-const HOOK_END: &str = "# kuroko-tun: end";
+const HOOK_BEGIN: &str = "# kuroko-client: begin";
+const HOOK_END: &str = "# kuroko-client: end";
 
 pub struct Env;
 
@@ -51,7 +51,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     let user = match steer {
         Steer::User(name) => match run("/usr/bin/id", &["-u", name]) {
             Ok(uid) => Some((name.clone(), uid.trim().to_string())),
-            Err(e) => return eprintln!("kuroko-tun: {e}"),
+            Err(e) => return eprintln!("kuroko-client: {e}"),
         },
         Steer::All => None,
     };
@@ -63,7 +63,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
         .and_then(|_| replace(ENV_FISH, &shell::fish_script(vars, &removed, ENV_FISH)))
         .and_then(|_| replace(ENV_STATE, &state.to_string()));
     if let Err(e) = written {
-        return eprintln!("kuroko-tun: /etc/kuroko: {e}");
+        return eprintln!("kuroko-client: /etc/kuroko: {e}");
     }
     let _ = fs::remove_file("/etc/kuroko/env"); // the single file of earlier versions
     let uid = user.as_ref().map(|(_, uid)| uid.as_str());
@@ -77,7 +77,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
         if loaded != text
             && let Err(e) = fs::write(startup, loaded)
         {
-            eprintln!("kuroko-tun: {startup}: {e}");
+            eprintln!("kuroko-client: {startup}: {e}");
         }
     }
     let fish = format!("test -r {ENV_FISH}; and source {ENV_FISH}\n");
@@ -86,7 +86,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
         None => fs::create_dir_all(std::path::Path::new(FISH_SYSTEM).parent().unwrap()).and_then(|_| fs::write(FISH_SYSTEM, &fish)).map_err(|e| e.to_string()),
     };
     if let Err(e) = fished {
-        eprintln!("kuroko-tun: fish: {e}");
+        eprintln!("kuroko-client: fish: {e}");
     }
     if let Some(old_uid) = &old.launchd {
         let kept = |name: &&String| state.launchd.as_ref() == Some(old_uid) && state.names.contains(name);

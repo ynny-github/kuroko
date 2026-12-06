@@ -8,5 +8,5 @@ publish = false
 [dev-dependencies]
 kuroko.workspace = true
 kuroko-shared.workspace = true
-kuroko-tun.workspace = true
+kuroko-client.workspace = true
 tokio.workspace = true
