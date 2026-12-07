@@ -28,31 +28,26 @@ pub fn target(steer: &Steer) -> Option<String> {
     }
 }
 
-/// Only services started after this see them, as with any systemd variable.
-pub fn set_running(target: &str, vars: &[(String, String)], removed: &[String]) {
-    let set: Vec<String> = vars.iter().map(|(name, value)| format!("{name}={value}")).collect();
+/// Has the running managers read environment.d again, which `persist` wrote first. Only
+/// services started after this see the variables, as with any systemd variable.
+/// Not `set-environment`: its `unset-environment` cannot take away what a manager read
+/// from environment.d when it started, so a removed variable would stay.
+pub fn set_running(target: &str, _: &[(String, String)], _: &[String]) {
+    reload(target);
+}
+
+pub fn unset_running(target: &str, _: &[String]) {
+    reload(target);
+}
+
+/// As each user, through their own bus; root has no say in a user's manager otherwise.
+fn reload(target: &str) {
     for uid in running_uids(Path::new("/run/user"), target) {
-        if !removed.is_empty() {
-            systemctl(&uid, "unset-environment", removed);
+        let user = format!("#{uid}");
+        let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
+        if let Err(e) = run("/usr/bin/sudo", &["-u", &user, "/usr/bin/env", &runtime, "/usr/bin/systemctl", "--user", "daemon-reload"]) {
+            eprintln!("kuroko-client: {e}");
         }
-        systemctl(&uid, "set-environment", &set);
-    }
-}
-
-pub fn unset_running(target: &str, names: &[String]) {
-    for uid in running_uids(Path::new("/run/user"), target) {
-        systemctl(&uid, "unset-environment", names);
-    }
-}
-
-/// As the user, through their own bus; root has no say in a user's manager otherwise.
-fn systemctl(uid: &str, verb: &str, args: &[String]) {
-    let user = format!("#{uid}");
-    let runtime = format!("XDG_RUNTIME_DIR=/run/user/{uid}");
-    let mut all = vec!["-u", &user, "/usr/bin/env", &runtime, "/usr/bin/systemctl", "--user", verb];
-    all.extend(args.iter().map(String::as_str));
-    if let Err(e) = run("/usr/bin/sudo", &all) {
-        eprintln!("kuroko-client: {e}");
     }
 }
 

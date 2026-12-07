@@ -95,13 +95,18 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
     if let Err(e) = fished {
         eprintln!("kuroko-client: fish: {e}");
     }
-    if let Some(old_target) = old.target.as_ref().filter(|old| state.target.as_ref() != Some(*old)) {
-        os::unset_running(old_target, &old.vars.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+    // Steered elsewhere now: take the variables back from whoever had them.
+    if old.user != state.user || old.target != state.target {
+        os::unpersist(old.user.as_deref());
+        if let Some(old_target) = &old.target {
+            os::unset_running(old_target, &old.vars.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+        }
     }
+    // First, since on Linux the running managers read what this writes.
+    os::persist(user.as_ref().map(|(name, uid)| (name.as_str(), uid.as_str())), vars);
     if let Some(target) = &state.target {
         os::set_running(target, vars, &removed);
     }
-    os::persist(user.as_ref().map(|(name, uid)| (name.as_str(), uid.as_str())), vars);
     if changed.is_empty() {
         return;
     }
@@ -124,10 +129,10 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
 /// Removes what `apply_env` added.
 fn remove_env() {
     let state = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
+    os::unpersist(state.user.as_deref());
     if let Some(target) = &state.target {
         os::unset_running(target, &state.vars.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     }
-    os::unpersist(state.user.as_deref());
     for startup in SHELL_STARTUP {
         let text = fs::read_to_string(startup).unwrap_or_default();
         let rest = without_hook(&text);
