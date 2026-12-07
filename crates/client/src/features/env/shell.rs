@@ -143,8 +143,19 @@ mod tests {
         std::fs::write(dir.join("environment.d/kuroko.conf"), &text).unwrap();
         let out = std::process::Command::new(generator).env_clear().env("XDG_CONFIG_HOME", &dir).output().unwrap();
         let out = String::from_utf8(out.stdout).unwrap();
-        assert!(out.lines().any(|l| l == format!("A={TRICKY}")), "{out}");
-        assert!(out.lines().any(|l| l == "B= lead \"q\" ${HOME} $HOME"), "{out}");
+        // The generator prints values double-quoted for a shell, with `\ " ` $` escaped.
+        let value = |name: &str| {
+            let line = out.lines().find_map(|l| l.strip_prefix(&format!("{name}=")))?;
+            let quoted = line.strip_prefix('"')?.strip_suffix('"')?;
+            let mut value = String::new();
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                value.push(if c == '\\' { chars.next()? } else { c });
+            }
+            Some(value)
+        };
+        assert_eq!(value("A").as_deref(), Some(TRICKY), "{out}");
+        assert_eq!(value("B").as_deref(), Some(" lead \"q\" ${HOME} $HOME"), "{out}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
