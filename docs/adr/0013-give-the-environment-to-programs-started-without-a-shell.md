@@ -4,10 +4,10 @@ ADR 0008 の環境変数は、シェルの起動ファイルから読むスク�
 
 | | 動いている親に伝える | 親が起動するときに読む |
 |---|---|---|
-| Linux(systemd) | `systemctl --user set-environment` / `unset-environment` | `environment.d/kuroko.conf` |
+| Linux(systemd) | `systemctl --user daemon-reload` で、environment.d を読み直させる | `environment.d/kuroko.conf` |
 | macOS | `launchctl setenv` / `unsetenv`(gui ドメイン) | `/Library/LaunchAgents/` の LaunchAgent が、ログインのたびに入れ直す |
 
-対象は流し分けと同じにする。`--user` ではそのユーザーだけに入れる。Linux では、そのユーザーの `~/.config/environment.d/` に、そのユーザーの権限で書く(ADR 0008 の fish と同じ理由)。LaunchAgent は全員のログインで動くが、そのユーザーの uid のときだけ入れる。`--all` では、Linux は `/etc/environment.d/` に書き、ユーザーマネージャーが動いている全員に伝える。macOS は、画面の前にいるユーザーに伝える。
+対象は流し分けと同じにする。`--user` ではそのユーザーだけに入れる。Linux では、そのユーザーの `~/.config/environment.d/` に、そのユーザーの権限で書く(ADR 0008 の fish と同じ理由)。LaunchAgent は全員のログインで動くが、そのユーザーの uid のときだけ入れる。`--all` では、Linux は `/etc/environment.d/` に書き、ユーザーマネージャーが動いている全員に読み直させる。macOS は、画面の前にいるユーザーに伝える。
 
 すでに動いているプログラムには、どの方法でも届かない。常駐のサービスは再起動が要るので、値が変わったら、利用者が決めたコマンド(フック)を実行する。フックは client の設定ファイル `/etc/kuroko/client.toml` に書く。
 
@@ -21,6 +21,7 @@ env_changed = "/usr/local/bin/restart-agents"
 ## Considered Options
 
 - **`systemctl --user set-environment` だけ**: ユーザーマネージャーはログアウトや再起動で終わり、次に起動したものは値を持っていない。`--user` のユーザーがログインしていないと、マネージャーがいないので入れられない。macOS の `launchctl setenv` だけで済ませた場合も、同じ問題がある。
+- **environment.d に書き、動いているマネージャーには `set-environment` / `unset-environment` で伝える**: `unset-environment` は `set-environment` で入れた値しか消せず、マネージャーが起動のときに environment.d から読んだ値は残る。proxy が送らなくなった変数や `uninstall` の後の変数が、次のログインまで古い値のまま残る(VM で確かめた)。`daemon-reload` なら、マネージャーは environment.d を読み直し、なくなった変数も消える。
 - **`environment.d` だけ**: 動いているマネージャーは読み直さないので、次にログインするまで効かない。最初の参加で入れたい値が、すぐには効かない。
 - **フックを proxy の設定に書いて client に送る**: proxy が client の上で、root としてコマンドを実行できるようになる。ADR 0008 のとおり client は乗っ取られた proxy からは守らないが、届くものは環境変数と HTTPS の中身にとどめ、ホストの root の権限は渡さない。
 - **フックを `setup` の引数にする**: 変えるたびに `setup` をやり直すことになる。設定ファイルなら、フックを実行するときに毎回読むので、書き換えればそのまま効く。
@@ -36,5 +37,7 @@ env_changed = "/usr/local/bin/restart-agents"
 - `environment.d` は `$` と `\` を展開するので、値はエスケープして書く。値に改行がないことは、ADR 0008 の確認で保証されている。
 - systemd のない Linux では、シェルを通らないプログラムには届かない。
 - GNOME や KDE の Wayland のセッションは、ユーザーマネージャーの環境をデスクトップのアプリにも渡す。そのため Linux でも、macOS の `launchctl setenv` と同じように、デスクトップのアプリに届く。
-- macOS の LaunchAgent はログインの後に動く。そのため、ログインの直後に起動したアプリには、値がまだ届いていないことがある。
+- `daemon-reload` は、そのユーザーのサービスの定義も読み直す。動いているサービスは再起動しない。
+- macOS の LaunchAgent はログインの後に動く。そのため、ログインの直後に起動したアプリには、値がまだ届いていないことがある(実機ではまだ確かめていない)。
 - `uninstall` は、`environment.d` のファイルと LaunchAgent を消し、動いている親からも変数を消す。
+- Ubuntu 24.04(systemd 255)の VM で、`--user` について次を確かめた。参加するとそのユーザーのマネージャーと environment.d に値が入り、フックが 1 回動く。同じ値で参加し直してもフックは動かない。値を変えると変わった名前だけでフックが動く。マネージャーを再起動しても値は残る。`client.toml` を他人が書き込めるとフックは動かず、理由がログに出る。proxy が変数を送らなくなるとマネージャーからも消える。`uninstall` の後はマネージャーにも environment.d にも残らず、`client.toml` だけが残る。macOS の LaunchAgent は、まだ実機で確かめていない。

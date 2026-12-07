@@ -203,6 +203,47 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 - 同じ名前を app、`dummy`、`[env]` のうち 2 か所から設定すると、kuroko は起動しません。`PATH` や `LD_*` など、シェルや実行に関わる名前は設定できません。
 - 値を変えたときは proxy を再起動します。client は接続し直したときに受け取り、開いているシェルでは次のコマンドから効きます。
 
+### シェルを通らずに起動するプログラムに環境変数を渡す
+
+`kuroko-client` は、環境変数をシェルの起動ファイルに入れるだけでなく、OS のユーザーごとの環境にも入れます。そのため、デスクトップのアプリや、systemd のユーザーのサービスとして常駐するプログラム(たとえば、`claude` を子プロセスとして起動する IDE のサーバー)にも届きます(ADR 0013)。
+
+| | 参加したときに、動いているセッションへ | ログインのたびに読まれる場所 |
+|---|---|---|
+| macOS | `launchctl setenv` | `/Library/LaunchAgents/kuroko.client.env.plist`(`/etc/kuroko/env.launchd.sh` を実行する) |
+| Linux(systemd) | `systemctl --user daemon-reload`(下の environment.d を読み直させる) | `--user` はそのユーザーの `~/.config/environment.d/kuroko.conf`、`--all` は `/etc/environment.d/kuroko.conf` |
+
+- `--user` では流し分けたユーザーにだけ入れます。`--all` では、macOS は画面の前にいるユーザーに、Linux はユーザーのサービスが動いている全員に入れます。ログインのたびに読まれる場所は、全員に効きます。
+- Linux で、`--user` のユーザーがログインしていないときは、ファイルだけを書きます。次にログインしたときから効きます。systemd のない Linux では、どちらも行いません。
+- すでに動いているプログラムには届きません。常駐のサービスは、下のフックなどで再起動してください。
+
+#### 値が変わったときにコマンドを実行する
+
+client の設定ファイル `/etc/kuroko/client.toml` にフックを書くと、環境変数の値が変わったとき(最初の参加を含む)に、そのコマンドを root として `/bin/sh -c` で実行します。参加し直しても値が同じなら実行しません。
+
+```toml
+[hooks]
+env_changed = "/usr/local/bin/restart-agents"
+```
+
+フックには、次の環境変数が渡ります。
+
+- 新しい環境変数そのもの(`CLAUDE_CODE_OAUTH_TOKEN` など)
+- `KUROKO_CHANGED`: 変わった変数の名前(空白区切り。消えた名前も含む)
+- `KUROKO_USER`: `--user` のユーザー名(`--all` では空)
+
+```sh
+#!/bin/sh
+# Linux で、エージェントのユーザーの IDE のサーバーを再起動する例
+case " $KUROKO_CHANGED " in
+  *" CLAUDE_CODE_OAUTH_TOKEN "*) systemctl --user -M "$KUROKO_USER@" restart my-ide-server ;;
+esac
+```
+
+- `client.toml` は root の持ち物で、root 以外が書き込めない必要があります。そうでなければ、フックを実行せずにログに理由を出します。
+- 設定はフックを実行するたびに読むので、書き換えても `kuroko-client` の再起動は要りません。
+- フックの終わりは待ちません。失敗したときは、終了コードと標準エラー出力をログ(macOS は `/var/log/kuroko-client.log`、Linux は `journalctl -u kuroko-client`)に出します。
+- `uninstall` は `client.toml` を消さずに残します。
+
 ### client に proxy の CA を信頼させる
 
 proxy の CA は、最初の起動で `state/ca.pem` と `state/ca.key` に作られます。`kuroko-client setup` と `join` は、参加したときに受け取った CA 証明書を、macOS ではシステムのキーチェーンに、Linux では `/usr/local/share/ca-certificates/` に置いて `update-ca-certificates` で、信頼する証明書として登録します。`uninstall` で外します。Linux では `curl` など OpenSSL の証明書の束を読むツールも信頼します。
@@ -220,7 +261,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 
 - proxy を動かすユーザーで、先に `claude` を起動して `/login` を済ませておきます。proxy はそのログインを macOS ではキーチェーンから、ほかの OS では `~/.claude/.credentials.json` から読みます。ログインがなければ proxy は起動しません。
 - proxy は `api.anthropic.com` と `mcp-proxy.anthropic.com` への要求の `Authorization` を、そのログインのトークンで上書きします。
-- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-client` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env.sh`(zsh と bash)と `/etc/kuroko/env.fish` に書きます。zsh は `/etc/zshenv`、bash は `/etc/bashrc` に足した 1 行から読み、`--user` のときは流し分けたユーザーの uid のときだけ読みます。fish は、`--user` ではそのユーザーの `~/.config/fish/conf.d/kuroko.fish`、`--all` では `/usr/local/share/fish/vendor_conf.d/kuroko.fish` から読みます。デスクトップのアプリには `launchctl setenv` で渡します。対話のシェルはプロンプトのたびに読み直すので、開いたままのシェルでも次のコマンドから新しい値が効きます。すでに動いているプログラムには届きません。
+- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-client` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env.sh`(zsh と bash)と `/etc/kuroko/env.fish` に書きます。zsh は `/etc/zshenv`、bash は `/etc/bashrc` に足した 1 行から読み、`--user` のときは流し分けたユーザーの uid のときだけ読みます。fish は、`--user` ではそのユーザーの `~/.config/fish/conf.d/kuroko.fish`、`--all` では `/usr/local/share/fish/vendor_conf.d/kuroko.fish` から読みます。シェルを通らずに起動するプログラムには、OS のユーザーごとの環境で渡します(上の「シェルを通らずに起動するプログラムに環境変数を渡す」)。対話のシェルはプロンプトのたびに読み直すので、開いたままのシェルでも次のコマンドから新しい値が効きます。すでに動いているプログラムには届きません。
 - トークンの期限が 5 分を切ると、proxy は proxy のユーザーで `claude mcp list` を実行し、Claude Code にトークンを更新させます。`claude` に `PATH` が通っている必要があります。
 - 設定を変えたら proxy を再起動します。client は再接続したときに新しい環境変数を受け取ります。
 
