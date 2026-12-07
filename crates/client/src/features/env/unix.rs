@@ -1,7 +1,7 @@
 //! The environment as scripts for zsh, bash and fish, a line in the shells' startup
 //! files to load them, and on macOS launchd for apps.
 
-use super::shell;
+use super::{hook, shell};
 use crate::core::feature::Feature;
 use crate::core::join::Joined;
 #[cfg(target_os = "macos")]
@@ -47,7 +47,8 @@ impl Feature for Env {
 /// through a line in their startup files, and in apps the user starts, through launchd.
 fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
-    let removed: Vec<String> = old.names.iter().filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
+    let removed: Vec<String> = old.vars.iter().map(|(name, _)| name).filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
+    let changed = hook::changed(&old.vars, vars);
     let user = match steer {
         Steer::User(name) => match run("/usr/bin/id", &["-u", name]) {
             Ok(uid) => Some((name.clone(), uid.trim().to_string())),
@@ -55,7 +56,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
         },
         Steer::All => None,
     };
-    let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), launchd: gui_uid(steer), names: vars.iter().map(|(n, _)| n.clone()).collect() };
+    let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), target: gui_uid(steer), vars: vars.to_vec() };
     // Each file is replaced whole, so a shell never reads half of one.
     let replace = |path: &str, text: &str| fs::write(format!("{path}.new"), text).and_then(|_| fs::rename(format!("{path}.new"), path));
     let written = fs::create_dir_all("/etc/kuroko")
@@ -88,21 +89,24 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     if let Err(e) = fished {
         eprintln!("kuroko-client: fish: {e}");
     }
-    if let Some(old_uid) = &old.launchd {
-        let kept = |name: &&String| state.launchd.as_ref() == Some(old_uid) && state.names.contains(name);
-        unset_gui_env(old_uid, old.names.iter().filter(|name| !kept(name)));
+    if let Some(old_uid) = &old.target {
+        let kept = |name: &&String| state.target.as_ref() == Some(old_uid) && vars.iter().any(|(n, _)| n == *name);
+        unset_gui_env(old_uid, old.vars.iter().map(|(name, _)| name).filter(|name| !kept(name)));
     }
     // Only apps started after this see them, as with any launchd variable.
-    if let Some(uid) = &state.launchd {
+    if let Some(uid) = &state.target {
         set_gui_env(uid, vars);
+    }
+    if !changed.is_empty() {
+        eprintln!("kuroko-client: the environment changed: {}", changed.join(" "));
     }
 }
 
 /// Removes what `apply_env` added.
 fn remove_env() {
     let state = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
-    if let Some(uid) = &state.launchd {
-        unset_gui_env(uid, state.names.iter());
+    if let Some(uid) = &state.target {
+        unset_gui_env(uid, state.vars.iter().map(|(name, _)| name));
     }
     for startup in SHELL_STARTUP {
         let text = fs::read_to_string(startup).unwrap_or_default();
@@ -183,8 +187,9 @@ fn gui_uid(_: &Steer) -> Option<String> {
 #[derive(Debug, Default, PartialEq)]
 struct EnvState {
     user: Option<String>,
-    launchd: Option<String>,
-    names: Vec<String>,
+    /// Whose running session has the variables (see `gui_uid`).
+    target: Option<String>,
+    vars: Vec<(String, String)>,
 }
 
 impl EnvState {
@@ -193,8 +198,10 @@ impl EnvState {
         for line in text.lines() {
             match line.split_once(' ') {
                 Some(("user", name)) => state.user = Some(name.to_string()),
-                Some(("launchd", uid)) => state.launchd = Some(uid.to_string()),
-                Some(("names", names)) => state.names = names.split_whitespace().map(str::to_string).collect(),
+                Some(("target" | "launchd", target)) => state.target = Some(target.to_string()),
+                Some(("var", var)) => state.vars.extend(var.split_once('=').map(|(n, v)| (n.to_string(), v.to_string()))),
+                // Earlier versions kept no values; NUL is never a real one (ADR 0008), so each counts as changed.
+                Some(("names", names)) => state.vars = names.split_whitespace().map(|n| (n.to_string(), "\0".to_string())).collect(),
                 _ => {}
             }
         }
@@ -207,10 +214,10 @@ impl std::fmt::Display for EnvState {
         if let Some(user) = &self.user {
             writeln!(f, "user {user}")?;
         }
-        if let Some(uid) = &self.launchd {
-            writeln!(f, "launchd {uid}")?;
+        if let Some(target) = &self.target {
+            writeln!(f, "target {target}")?;
         }
-        writeln!(f, "names {}", self.names.join(" "))
+        self.vars.iter().try_for_each(|(name, value)| writeln!(f, "var {name}={value}"))
     }
 }
 
@@ -264,11 +271,13 @@ mod tests {
         }
     }
     #[test]
-    fn env_state_round_trips() {
-        let state = EnvState { user: Some("agent".into()), launchd: Some("502".into()), names: vec!["A".into(), "B".into()] };
+    fn state_round_trips_and_reads_the_old_format() {
+        let state = EnvState { user: Some("agent".into()), target: Some("502".into()), vars: vec![("A".into(), "x y=z".into())] };
         assert_eq!(EnvState::parse(&state.to_string()), state);
-        let all = EnvState { names: vec!["A".into()], ..Default::default() };
-        assert_eq!(EnvState::parse(&all.to_string()), all);
         assert_eq!(EnvState::parse(""), EnvState::default());
+        let old = EnvState::parse("user agent\nlaunchd 502\nnames A B\n");
+        assert_eq!(old.target.as_deref(), Some("502"));
+        assert_eq!(old.vars.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(hook::changed(&old.vars, &[("A".into(), "".into())]), ["A", "B"], "old names count as changed, even against an empty value");
     }
 }
