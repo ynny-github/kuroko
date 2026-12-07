@@ -1,11 +1,14 @@
 //! The environment as scripts for zsh, bash and fish, a line in the shells' startup
-//! files to load them, and on macOS launchd for apps.
+//! files to load them, and the OS's own environment for programs started without a
+//! shell (ADR 0013): launchd on macOS, systemd on Linux.
 
 use super::{hook, shell};
 use crate::core::feature::Feature;
 use crate::core::join::Joined;
+#[cfg(target_os = "linux")]
+use super::linux as os;
 #[cfg(target_os = "macos")]
-use crate::core::os::launchctl;
+use super::macos as os;
 use crate::core::os::run;
 use crate::core::steer::Steer;
 use std::fs;
@@ -47,7 +50,7 @@ impl Feature for Env {
 }
 
 /// Replaces the steered user's environment with the proxy's list: in shells,
-/// through a line in their startup files, and in apps the user starts, through launchd.
+/// through a line in their startup files, and in the OS's environment.
 fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hook::Hooks, String>) {
     let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
     let removed: Vec<String> = old.vars.iter().map(|(name, _)| name).filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
@@ -59,7 +62,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
         },
         Steer::All => None,
     };
-    let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), target: gui_uid(steer), vars: vars.to_vec() };
+    let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), target: os::target(steer), vars: vars.to_vec() };
     // Each file is replaced whole, so a shell never reads half of one.
     let replace = |path: &str, text: &str| fs::write(format!("{path}.new"), text).and_then(|_| fs::rename(format!("{path}.new"), path));
     let written = fs::create_dir_all("/etc/kuroko")
@@ -92,14 +95,13 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
     if let Err(e) = fished {
         eprintln!("kuroko-client: fish: {e}");
     }
-    if let Some(old_uid) = &old.target {
-        let kept = |name: &&String| state.target.as_ref() == Some(old_uid) && vars.iter().any(|(n, _)| n == *name);
-        unset_gui_env(old_uid, old.vars.iter().map(|(name, _)| name).filter(|name| !kept(name)));
+    if let Some(old_target) = old.target.as_ref().filter(|old| state.target.as_ref() != Some(*old)) {
+        os::unset_running(old_target, &old.vars.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     }
-    // Only apps started after this see them, as with any launchd variable.
-    if let Some(uid) = &state.target {
-        set_gui_env(uid, vars);
+    if let Some(target) = &state.target {
+        os::set_running(target, vars, &removed);
     }
+    os::persist(user.as_ref().map(|(name, uid)| (name.as_str(), uid.as_str())), vars);
     if changed.is_empty() {
         return;
     }
@@ -122,9 +124,10 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
 /// Removes what `apply_env` added.
 fn remove_env() {
     let state = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
-    if let Some(uid) = &state.target {
-        unset_gui_env(uid, state.vars.iter().map(|(name, _)| name));
+    if let Some(target) = &state.target {
+        os::unset_running(target, &state.vars.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     }
+    os::unpersist(state.user.as_deref());
     for startup in SHELL_STARTUP {
         let text = fs::read_to_string(startup).unwrap_or_default();
         let rest = without_hook(&text);
@@ -148,7 +151,7 @@ fn remove_env() {
 const FISH_USER_WRITE: &str = r#"[ -d "$HOME/.config/fish" ] || exit 0; mkdir -p "$HOME/.config/fish/conf.d" && cat > "$HOME/.config/fish/conf.d/kuroko.fish""#;
 const FISH_USER_REMOVE: &str = r#"rm -f "$HOME/.config/fish/conf.d/kuroko.fish""#;
 
-fn as_user(name: &str, script: &str, input: &str) -> Result<(), String> {
+pub(super) fn as_user(name: &str, script: &str, input: &str) -> Result<(), String> {
     let mut child = Command::new("/usr/bin/sudo")
         .args(["-u", name, "-H", "/bin/sh", "-c", script])
         .stdin(Stdio::piped())
@@ -164,47 +167,11 @@ fn as_user(name: &str, script: &str, input: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn set_gui_env(uid: &str, vars: &[(String, String)]) {
-    for (name, value) in vars {
-        let _ = launchctl(&["asuser", uid, "/bin/launchctl", "setenv", name, value]);
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn unset_gui_env<'a>(uid: &str, names: impl Iterator<Item = &'a String>) {
-    for name in names {
-        let _ = launchctl(&["asuser", uid, "/bin/launchctl", "unsetenv", name]);
-    }
-}
-
-// shortcut: Linux has no launchd; desktop apps get the variables only through a shell, set them in the user's systemd environment if apps need them
-#[cfg(target_os = "linux")]
-fn set_gui_env(_: &str, _: &[(String, String)]) {}
-
-#[cfg(target_os = "linux")]
-fn unset_gui_env<'a>(_: &str, _: impl Iterator<Item = &'a String>) {}
-
-/// The user whose apps get the variables: the steered one, or with --all whoever is at the screen.
-#[cfg(target_os = "macos")]
-fn gui_uid(steer: &Steer) -> Option<String> {
-    let uid = match steer {
-        Steer::User(name) => run("/usr/bin/id", &["-u", name]),
-        Steer::All => run("/usr/bin/stat", &["-f", "%u", "/dev/console"]),
-    };
-    uid.ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
-}
-
-#[cfg(target_os = "linux")]
-fn gui_uid(_: &Steer) -> Option<String> {
-    None
-}
-
 /// What was applied, kept in ENV_STATE.
 #[derive(Debug, Default, PartialEq)]
 struct EnvState {
     user: Option<String>,
-    /// Whose running session has the variables (see `gui_uid`).
+    /// Whose running session has the variables (see `os::target`).
     target: Option<String>,
     vars: Vec<(String, String)>,
 }
