@@ -227,9 +227,10 @@ env_changed = "/usr/local/bin/restart-agents"
 
 フックには、次の環境変数が渡ります。
 
-- 新しい環境変数そのもの(`CLAUDE_CODE_OAUTH_TOKEN` など)
-- `KUROKO_CHANGED`: 変わった変数の名前(空白区切り。消えた名前も含む)
+- `KUROKO_CHANGED`: 変わった変数の名前(空白区切り。消えた名前も含む)。流し分ける相手が変わったときは、すべての名前
 - `KUROKO_USER`: `--user` のユーザー名(`--all` では空)
+
+新しい値そのものは渡しません。root のシェルに proxy の送った変数を入れると、乗っ取られた proxy に root の権限を与えることになるためです。値が要るときは `/etc/kuroko/env.sh` を読んでください。
 
 ```sh
 #!/bin/sh

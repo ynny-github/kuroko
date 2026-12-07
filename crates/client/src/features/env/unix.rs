@@ -54,7 +54,6 @@ impl Feature for Env {
 fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hook::Hooks, String>) {
     let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
     let removed: Vec<String> = old.vars.iter().map(|(name, _)| name).filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
-    let changed = hook::changed(&old.vars, vars);
     let user = match steer {
         Steer::User(name) => match run("/usr/bin/id", &["-u", name]) {
             Ok(uid) => Some((name.clone(), uid.trim().to_string())),
@@ -63,6 +62,7 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
         Steer::All => None,
     };
     let state = EnvState { user: user.as_ref().map(|(name, _)| name.clone()), target: os::target(steer), vars: vars.to_vec() };
+    let changed = changed_since(&old, &state);
     // Each file is replaced whole, so a shell never reads half of one.
     let replace = |path: &str, text: &str| fs::write(format!("{path}.new"), text).and_then(|_| fs::rename(format!("{path}.new"), path));
     let written = fs::create_dir_all("/etc/kuroko")
@@ -113,10 +113,10 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
     eprintln!("kuroko-client: the environment changed: {}", changed.join(" "));
     match hooks() {
         Ok(hook::Hooks { env_changed: Some(command) }) => {
-            let (user, vars) = (state.user, vars.to_vec());
+            let user = state.user;
             // Not waited for: a hook that hangs must not hold up the connection.
             std::thread::spawn(move || {
-                if let Err(e) = hook::run(&command, user.as_deref(), &vars, &changed) {
+                if let Err(e) = hook::run(&command, user.as_deref(), &changed) {
                     eprintln!("kuroko-client: env_changed hook: {e}");
                 }
             });
@@ -124,6 +124,16 @@ fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hoo
         Ok(_) => {}
         Err(e) => eprintln!("kuroko-client: {e}"),
     }
+}
+
+/// The names a hook should hear about: when steered elsewhere, all of them, since the
+/// new user's services have none yet and the old user's still have them.
+fn changed_since(old: &EnvState, new: &EnvState) -> Vec<String> {
+    if old.user == new.user && old.target == new.target {
+        return hook::changed(&old.vars, &new.vars);
+    }
+    let gone = old.vars.iter().filter(|(name, _)| !new.vars.iter().any(|(n, _)| n == name));
+    new.vars.iter().chain(gone).map(|(name, _)| name.clone()).collect()
 }
 
 /// Removes what `apply_env` added.
@@ -259,6 +269,16 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn steering_elsewhere_changes_every_name() {
+        let vars = vec![("A".to_string(), "1".to_string())];
+        let old = EnvState { user: Some("a".into()), target: Some("501".into()), vars: vars.clone() };
+        let same = EnvState { user: Some("a".into()), target: Some("501".into()), vars: vec![("A".into(), "1".into()), ("B".into(), "2".into())] };
+        assert_eq!(changed_since(&old, &same), ["B"]);
+        let moved = EnvState { user: Some("b".into()), target: Some("502".into()), vars: vec![("B".into(), "2".into())] };
+        assert_eq!(changed_since(&old, &moved), ["B", "A"], "the new user's services need a restart too");
+    }
+
     #[test]
     fn state_round_trips_and_reads_the_old_format() {
         let state = EnvState { user: Some("agent".into()), target: Some("502".into()), vars: vec![("A".into(), "x y=z".into())] };
