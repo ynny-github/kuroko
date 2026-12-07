@@ -1,4 +1,5 @@
-//! The proxy's environment list as scripts the steered users' shells read (ADR 0008).
+//! The proxy's environment list as scripts the steered users' shells read (ADR 0008),
+//! and as what systemd and launchd read at login (ADR 0013).
 
 /// A script for zsh and bash that sets `vars`, unsets `removed`, and in an
 /// interactive shell re-reads itself (at `path`) before each prompt, so open
@@ -9,7 +10,7 @@ pub fn posix_script(vars: &[(String, String)], removed: &[String], path: &str) -
         script += &format!("unset {name}\n");
     }
     for (name, value) in vars {
-        script += &format!("export {name}='{}'\n", value.replace('\'', r"'\''"));
+        script += &format!("export {name}={}\n", quote(value));
     }
     script += &format!(
         r#"case $- in *i*)
@@ -24,6 +25,30 @@ esac
 "#
     );
     script
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// A script that hands `vars` to launchd for the apps of whoever logs in, or with `uid` only of that user.
+pub fn launchd_script(uid: Option<&str>, vars: &[(String, String)]) -> String {
+    let mut script = uid.map(|uid| format!("[ \"$(id -u)\" = {uid} ] || exit 0\n")).unwrap_or_default();
+    for (name, value) in vars {
+        script += &format!("/bin/launchctl setenv {name} {}\n", quote(value));
+    }
+    script
+}
+
+/// An environment.d file. Inside double quotes the reader unescapes `\ " ` $`, then
+/// expands `$NAME`, where `$$` stands for one `$`.
+pub fn environment_d(vars: &[(String, String)]) -> String {
+    let mut text = String::new();
+    for (name, value) in vars {
+        let escaped = value.replace('\\', r"\\").replace('"', r#"\""#).replace('`', r"\`").replace('$', "$$");
+        text += &format!("{name}=\"{escaped}\"\n");
+    }
+    text
 }
 
 /// The same for fish.
@@ -91,6 +116,35 @@ mod tests {
         let Some(out) = run("fish", &["--no-config", "-c"], &script) else { return }; // fish not installed
         assert_eq!(out, format!("{TRICKY}|unset"));
         assert!(!std::path::Path::new("/tmp/kuroko-pwned").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launchd_script_quotes_values_and_checks_the_uid() {
+        let script = launchd_script(Some("502"), &[("A".into(), TRICKY.into())]);
+        assert!(script.starts_with("[ \"$(id -u)\" = 502 ] || exit 0\n"));
+        // Replace launchctl with printf to see what it would get.
+        let shown = script.replace("/bin/launchctl setenv", "printf '%s=%s'").replace("[ \"$(id -u)\" = 502 ] || exit 0\n", "");
+        assert_eq!(run("/bin/sh", &["-c"], &shown).unwrap(), format!("A={TRICKY}"));
+        assert!(!launchd_script(None, &[]).contains("id -u"));
+    }
+
+    #[test]
+    fn environment_d_keeps_values_literal() {
+        let text = environment_d(&[("A".into(), TRICKY.into()), ("B".into(), " lead \"q\" ${HOME} $HOME".into())]);
+        // systemd's own reader, where it exists (Linux with systemd).
+        let generator = "/usr/lib/systemd/user-environment-generators/30-systemd-environment-d-generator";
+        if !std::path::Path::new(generator).exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kuroko-envd-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("environment.d")).unwrap();
+        std::fs::write(dir.join("environment.d/kuroko.conf"), &text).unwrap();
+        let out = std::process::Command::new(generator).env_clear().env("XDG_CONFIG_HOME", &dir).output().unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert!(out.lines().any(|l| l == format!("A={TRICKY}")), "{out}");
+        assert!(out.lines().any(|l| l == "B= lead \"q\" ${HOME} $HOME"), "{out}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
