@@ -1206,9 +1206,11 @@ dependencies = [
  "futures",
  "kuroko-shared",
  "rustls",
+ "serde",
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "tun",
 ]
 

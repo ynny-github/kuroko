@@ -31,11 +31,14 @@ const FISH_SYSTEM: &str = "/etc/fish/conf.d/kuroko.fish";
 const HOOK_BEGIN: &str = "# kuroko-client: begin";
 const HOOK_END: &str = "# kuroko-client: end";
 
-pub struct Env;
+pub struct Env {
+    /// Reads the hooks from the client's config, each time they may run.
+    pub hooks: fn() -> Result<hook::Hooks, String>,
+}
 
 impl Feature for Env {
     fn connected(&self, steer: &Steer, _: &Joined, env: &[(String, String)]) {
-        apply_env(steer, env);
+        apply_env(steer, env, self.hooks);
     }
 
     fn uninstall(&self) {
@@ -45,7 +48,7 @@ impl Feature for Env {
 
 /// Replaces the steered user's environment with the proxy's list: in shells,
 /// through a line in their startup files, and in apps the user starts, through launchd.
-fn apply_env(steer: &Steer, vars: &[(String, String)]) {
+fn apply_env(steer: &Steer, vars: &[(String, String)], hooks: fn() -> Result<hook::Hooks, String>) {
     let old = EnvState::parse(&fs::read_to_string(ENV_STATE).unwrap_or_default());
     let removed: Vec<String> = old.vars.iter().map(|(name, _)| name).filter(|old| !vars.iter().any(|(name, _)| name == *old)).cloned().collect();
     let changed = hook::changed(&old.vars, vars);
@@ -97,8 +100,22 @@ fn apply_env(steer: &Steer, vars: &[(String, String)]) {
     if let Some(uid) = &state.target {
         set_gui_env(uid, vars);
     }
-    if !changed.is_empty() {
-        eprintln!("kuroko-client: the environment changed: {}", changed.join(" "));
+    if changed.is_empty() {
+        return;
+    }
+    eprintln!("kuroko-client: the environment changed: {}", changed.join(" "));
+    match hooks() {
+        Ok(hook::Hooks { env_changed: Some(command) }) => {
+            let (user, vars) = (state.user, vars.to_vec());
+            // Not waited for: a hook that hangs must not hold up the connection.
+            std::thread::spawn(move || {
+                if let Err(e) = hook::run(&command, user.as_deref(), &vars, &changed) {
+                    eprintln!("kuroko-client: env_changed hook: {e}");
+                }
+            });
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!("kuroko-client: {e}"),
     }
 }
 

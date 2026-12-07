@@ -10,6 +10,9 @@ use kuroko_shared::join::Invitation;
 use kuroko_client::core::daemon;
 use kuroko_client::core::feature::Feature;
 use kuroko_client::core::steer::parse_steer;
+use kuroko_client::features::env::hook::Hooks;
+use serde::Deserialize;
+use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -36,11 +39,48 @@ pub fn read_invitation() -> Result<Invitation, String> {
     line.parse()
 }
 
+/// The client's own settings: what may change at any time. Steering stays a `setup` argument (ADR 0013).
+const CONFIG: &str = "/etc/kuroko/client.toml";
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    hooks: Hooks,
+}
+
+fn parse_config(text: &str) -> Result<Config, String> {
+    toml::from_str(text).map_err(|e| format!("{CONFIG}: {e}"))
+}
+
+/// Hooks run as root, so whoever can write the file could run anything as root.
+fn trusted(uid: u32, mode: u32) -> Result<(), String> {
+    if uid != 0 {
+        return Err(format!("{CONFIG} is not owned by root; its hooks are not run"));
+    }
+    if mode & 0o022 != 0 {
+        return Err(format!("{CONFIG} can be written by others than root; its hooks are not run"));
+    }
+    Ok(())
+}
+
+/// Read each time, so editing the file needs no restart (a restart would need a new invitation).
+fn hooks() -> Result<Hooks, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match fs::metadata(CONFIG) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Hooks::default()),
+        Err(e) => return Err(format!("{CONFIG}: {e}")),
+    };
+    trusted(meta.uid(), meta.mode())?;
+    Ok(parse_config(&fs::read_to_string(CONFIG).map_err(|e| format!("{CONFIG}: {e}"))?)?.hooks)
+}
+
 /// The composition root (ADR 0011): every feature the daemon and its commands call on.
 fn features() -> Arc<Vec<Arc<dyn Feature>>> {
     use kuroko_client::features::{env, http, ssh};
     // http writes the CA's file before env loads the variables that point at it.
-    Arc::new(vec![Arc::new(http::Http), Arc::new(ssh::unix::Ssh), Arc::new(env::unix::Env)])
+    Arc::new(vec![Arc::new(http::Http), Arc::new(ssh::unix::Ssh), Arc::new(env::unix::Env { hooks })])
 }
 
 async fn run() -> Result<(), String> {
@@ -53,7 +93,13 @@ async fn run() -> Result<(), String> {
             daemon::setup(steer, yes, read_invitation, &features()).await
         }
         Some((&"join", [])) => daemon::join(read_invitation()?, &features()).await,
-        Some((&"uninstall", [])) => daemon::uninstall(&features()),
+        Some((&"uninstall", [])) => {
+            daemon::uninstall(&features())?;
+            if fs::exists(CONFIG).unwrap_or(false) {
+                eprintln!("kept {CONFIG}");
+            }
+            Ok(())
+        }
         Some((&"daemon", rest)) => daemon::daemon(steer(rest)?.0, features()).await,
         Some((&"ssh-connect", [host, port])) => {
             kuroko_client::features::ssh::connect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await
@@ -70,5 +116,26 @@ async fn main() -> ExitCode {
             eprintln!("{message}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_reads_the_hook_and_rejects_unknown_keys() {
+        assert_eq!(parse_config("[hooks]\nenv_changed = \"/x\"\n").unwrap().hooks.env_changed.as_deref(), Some("/x"));
+        assert_eq!(parse_config("").unwrap().hooks.env_changed, None);
+        assert!(parse_config("[hooks]\nenv_change = \"/x\"\n").is_err());
+        assert!(parse_config("[hooks").is_err());
+    }
+
+    #[test]
+    fn only_a_root_owned_file_others_cannot_write_is_trusted() {
+        assert!(trusted(0, 0o100644).is_ok());
+        assert!(trusted(501, 0o100644).is_err());
+        assert!(trusted(0, 0o100664).is_err());
+        assert!(trusted(0, 0o100646).is_err());
     }
 }
