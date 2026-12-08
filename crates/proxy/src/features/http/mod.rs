@@ -1,10 +1,11 @@
 //! Inserting secrets into HTTPS requests (ADR 0007): the proxy's CA, the rules the
 //! config file writes, and the interceptor that opens a client's HTTPS with a
 //! certificate from the CA, sets each rule's header, and goes on over verified HTTPS.
+//! A TLS client that refuses the CA is remembered and passed through from then on (ADR 0014).
 
 use crate::core::insert::{Rule, Secret};
 use crate::core::names::matches;
-use crate::core::router::{CONNECT_TIMEOUT, Client, Conn, Interceptor, Stream, Task};
+use crate::core::router::{CONNECT_TIMEOUT, Client, Conn, Interceptor, Stream, Target, Task};
 use crate::core::secret::SecretSource;
 use crate::core::state::State;
 use serde::Deserialize;
@@ -19,8 +20,10 @@ use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use std::collections::HashMap;
+use rustls::server::{Acceptor, ClientHello};
+use rustls::{AlertDescription, ClientConfig, RootCertStore, ServerConfig};
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use time::{Duration, OffsetDateTime};
 
@@ -155,16 +158,21 @@ pub fn load_ca(state: &State) -> io::Result<(Arc<Ca>, String)> {
     Ok((Arc::new(ca), files[1].clone()))
 }
 
+/// Refusals: (client, host, ClientHello fingerprint) that refused the proxy's CA.
+/// Kept in memory only; a restart forgets them.
+type Refusals = Arc<Mutex<HashSet<(String, String, u64)>>>;
+
 /// Takes connections to hosts with a rule and inserts the rule's header.
 pub struct Inserter {
     ca: Arc<Ca>,
     upstream: Arc<ClientConfig>,
     rules: Vec<Rule>,
+    refusals: Refusals,
 }
 
 impl Inserter {
     pub fn new(rules: Vec<Rule>, ca: Arc<Ca>, upstream: Arc<ClientConfig>) -> Inserter {
-        Inserter { ca, upstream, rules }
+        Inserter { ca, upstream, rules, refusals: Refusals::default() }
     }
 }
 
@@ -175,10 +183,10 @@ impl Interceptor for Inserter {
 
     fn serve(&self, stream: Stream, conn: Conn, client: Arc<Client>) -> Task {
         let rule = self.rules.iter().find(|rule| matches(&rule.host, &conn.host)).cloned();
-        let (ca, upstream) = (self.ca.clone(), self.upstream.clone());
+        let (ca, upstream, refusals) = (self.ca.clone(), self.upstream.clone(), self.refusals.clone());
         Box::pin(async move {
             if let Some(rule) = rule {
-                intercept(ca, upstream, rule, stream, conn, client).await
+                intercept(ca, upstream, refusals, rule, stream, conn, client).await
             }
         })
     }
@@ -209,17 +217,42 @@ fn upstream_port(tls: bool, port: u16) -> u16 {
 /// HTTPS from the client is opened with a certificate from the proxy's CA; plain
 /// HTTP is taken as is. Either way the request goes on over verified HTTPS, so the
 /// secret only ever travels encrypted.
-async fn intercept(ca: Arc<Ca>, upstream: Arc<ClientConfig>, rule: Rule, mut stream: Stream, conn: Conn, client: Arc<Client>) {
+async fn intercept(
+    ca: Arc<Ca>,
+    upstream: Arc<ClientConfig>,
+    refusals: Refusals,
+    rule: Rule,
+    mut stream: Stream,
+    conn: Conn,
+    client: Arc<Client>,
+) {
     let Conn { src, dst, host: name, port } = conn;
     let mut first = [0u8; 1];
     if !matches!(tokio::time::timeout(CONNECT_TIMEOUT, stream.read_exact(&mut first)).await, Ok(Ok(_))) {
         return client.log("http", src, &dst, Some(&name), "deny", "sent nothing");
     }
-    // Hand the byte read back in front of the rest of the stream.
-    let (rest, write) = tokio::io::split(stream);
-    let stream = tokio::io::join(std::io::Cursor::new(first.to_vec()).chain(rest), write);
     // A TLS connection opens with a handshake record, type 0x16; HTTP opens with a method name.
     let tls = first[0] == 0x16;
+    let mut read = first.to_vec();
+    let mut refusal = None;
+    if tls {
+        let print = match tokio::time::timeout(CONNECT_TIMEOUT, read_hello(&mut stream, &mut read)).await {
+            Ok(Ok(print)) => print,
+            Ok(Err(reason)) => return client.log("https", src, &dst, Some(&name), "deny", reason),
+            Err(_) => return client.log("https", src, &dst, Some(&name), "deny", "no TLS handshake in time"),
+        };
+        refusal = Some((client.name().to_string(), name.clone(), print));
+    }
+    // Hand the bytes read back in front of the rest of the stream.
+    let (rest, write) = tokio::io::split(stream);
+    let stream = tokio::io::join(std::io::Cursor::new(read).chain(rest), write);
+    if let Some(key) = &refusal
+        && refusals.lock().unwrap().contains(key)
+    {
+        // No secret is inserted, so the client sees the real host's certificate.
+        client.log("https", src, &dst, Some(&name), "pass", &format!("client {:016x} refused the proxy's CA before", key.2));
+        return client.relay(Box::new(stream), src, dst, Target::Host(name, port)).await;
+    }
     let port = upstream_port(tls, port);
     let proto = if tls { "https" } else { "http" };
 
@@ -238,11 +271,72 @@ async fn intercept(ca: Arc<Ca>, upstream: Arc<ClientConfig>, rule: Rule, mut str
     };
     let opened = match tokio::time::timeout(CONNECT_TIMEOUT, accepted).await {
         Ok(Ok(opened)) => opened,
-        _ => return client.log(proto, src, &dst, Some(&name), "deny", "the client does not trust the proxy's CA"),
+        Ok(Err(e)) if refused(&e) => {
+            let key = refusal.expect("TLS has a fingerprint");
+            let reason = format!("client {:016x} refused the proxy's CA; passing it through from now on", key.2);
+            refusals.lock().unwrap().insert(key);
+            return client.log(proto, src, &dst, Some(&name), "deny", &reason);
+        }
+        _ => return client.log(proto, src, &dst, Some(&name), "deny", "TLS handshake with the client failed"),
     };
     match upstream_tls(&client, upstream, &name, port).await {
         Ok(up) => relay(opened, up, &name, port, header, report).await,
         Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
+    }
+}
+
+/// Reads until the ClientHello is complete, keeping every byte in `read`, and
+/// returns its fingerprint.
+async fn read_hello(stream: &mut Stream, read: &mut Vec<u8>) -> Result<u64, &'static str> {
+    let mut acceptor = Acceptor::default();
+    let mut fed = 0;
+    loop {
+        while fed < read.len() {
+            fed += acceptor.read_tls(&mut &read[fed..]).map_err(|_| "ClientHello too large")?;
+        }
+        match acceptor.accept() {
+            Ok(Some(accepted)) => return Ok(fingerprint(&accepted.client_hello())),
+            Ok(None) => {}
+            Err(_) => return Err("not a TLS handshake"),
+        }
+        let mut chunk = [0u8; 4096];
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return Err("closed during the TLS handshake"),
+            Ok(n) => read.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// Tells TLS stacks apart: the same program sends the same lists every time, and
+/// a container's TLS library sends different ones from the host's.
+fn fingerprint(hello: &ClientHello) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    without_grease(hello.cipher_suites().iter().map(|&v| u16::from(v))).hash(&mut hasher);
+    without_grease(hello.signature_schemes().iter().map(|&v| u16::from(v))).hash(&mut hasher);
+    without_grease(hello.named_groups().unwrap_or_default().iter().map(|&v| u16::from(v))).hash(&mut hasher);
+    hello.alpn().map(|alpn| alpn.collect::<Vec<_>>()).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// GREASE values (RFC 8701) are picked at random on each connection, so they are left out.
+fn without_grease(values: impl Iterator<Item = u16>) -> Vec<u16> {
+    values.filter(|v| !(v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff)).collect()
+}
+
+/// Whether the client's side of a failed handshake says it does not trust the certificate.
+/// A close without an alert counts too: some TLS libraries just hang up.
+fn refused(e: &io::Error) -> bool {
+    match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
+        Some(rustls::Error::AlertReceived(alert)) => matches!(
+            alert,
+            AlertDescription::UnknownCA
+                | AlertDescription::BadCertificate
+                | AlertDescription::CertificateUnknown
+                | AlertDescription::UnsupportedCertificate
+                | AlertDescription::AccessDenied
+        ),
+        Some(_) => false,
+        None => matches!(e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe),
     }
 }
 
@@ -348,6 +442,93 @@ mod tests {
         tokio::spawn(async move { tokio_rustls::TlsAcceptor::from(front).accept(proxy_front).await });
         let connector = tokio_rustls::TlsConnector::from(client_trusting(&other));
         assert!(connector.connect(server_name("api.example.com").unwrap(), client_io).await.is_err());
+    }
+
+    /// Rules that let everything through, loopback included.
+    struct Open;
+
+    impl crate::core::router::Destinations for Open {
+        fn target(&self, dst: std::net::SocketAddr) -> Result<Target, String> {
+            Ok(Target::Ip(dst.ip(), dst.port()))
+        }
+        fn named(&self, host: &str, port: u16) -> Result<Target, String> {
+            Ok(Target::Host(host.to_string(), port))
+        }
+        fn resolved(&self, _: std::net::SocketAddr) -> bool {
+            true
+        }
+        fn reads_names(&self, _: std::net::SocketAddr) -> bool {
+            false
+        }
+        fn name_in(&self, _: &[u8]) -> Result<Option<String>, &'static str> {
+            Err("not read")
+        }
+        fn answer_dns(&self, _: &[u8]) -> Option<crate::core::router::DnsAnswer> {
+            None
+        }
+    }
+
+    /// Sends one request through the inserter and returns what the real host saw,
+    /// or None when the TLS handshake failed.
+    async fn fetch(inserter: &Inserter, client: Arc<Client>, config: Arc<ClientConfig>, port: u16) -> Option<String> {
+        let (client_io, proxy_front) = tokio::io::duplex(1 << 16);
+        let conn = Conn { src: "10.0.0.1:1000".parse().unwrap(), dst: "localhost".into(), host: "localhost".into(), port };
+        tokio::spawn(inserter.serve(Box::new(proxy_front), conn, client));
+        let mut tls = tokio_rustls::TlsConnector::from(config).connect(server_name("localhost").unwrap(), client_io).await.ok()?;
+        tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        let _ = tls.read_to_string(&mut response).await;
+        Some(response)
+    }
+
+    /// A client that refuses the proxy's CA fails once, then reaches the real host
+    /// untouched; a client with another fingerprint that trusts the CA still gets the header.
+    #[tokio::test]
+    async fn a_client_refusing_the_ca_is_passed_through_from_then_on() {
+        // The real host's CA has another name, or clients would check the proxy's leaf against it.
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "real host CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let real_key = KeyPair::generate().unwrap();
+        let real = Ca::new(&params.self_signed(&real_key).unwrap().pem(), &real_key.serialize_pem()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let front = real.server_config("localhost").unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let front = front.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = tokio_rustls::TlsAcceptor::from(front).accept(tcp).await else { return };
+                    let echo = service_fn(|request: Request<Incoming>| async move {
+                        let auth = request.headers().get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+                        Ok::<_, std::convert::Infallible>(Response::new(format!("auth=[{auth}]")))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tls), echo).await;
+                });
+            }
+        });
+
+        let (cert, key) = Ca::generate();
+        let ca = Arc::new(Ca::new(&cert, &key).unwrap());
+        let rule = Rule::fixed("localhost", "authorization", "Bearer real").unwrap();
+        let inserter = Inserter::new(vec![rule], ca.clone(), client_trusting(&real.pem));
+        let client = Client::new("c".into(), Box::new(Open), Arc::default());
+
+        let refusing = client_trusting(&real.pem);
+        assert_eq!(fetch(&inserter, client.clone(), refusing.clone(), port).await, None, "the first try fails");
+        let passed = fetch(&inserter, client.clone(), refusing, port).await.expect("passed through");
+        assert!(passed.contains("auth=[]"), "{passed}");
+
+        let mut trusting = (*client_trusting(&ca.pem)).clone();
+        trusting.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let inserted = fetch(&inserter, client, Arc::new(trusting), port).await.expect("inserted");
+        assert!(inserted.contains("auth=[Bearer real]"), "{inserted}");
+    }
+
+    #[test]
+    fn grease_is_left_out_of_the_fingerprint() {
+        assert_eq!(without_grease([0x0a0a, 0x1301, 0xfafa, 0x1302, 0x0a1a].into_iter()), vec![0x1301, 0x1302, 0x0a1a]);
     }
 
     fn rule(value: &str, secret: &str) -> RuleConfig {

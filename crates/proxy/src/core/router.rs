@@ -102,6 +102,10 @@ impl Client {
         Arc::new(Client { name, destinations, plugins })
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn log(&self, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) {
         eprintln!("{}", log_line(&self.name, proto, src, dst, host, action, reason));
     }

@@ -20,6 +20,10 @@ _Avoid_: credential、資格情報
 client が持たない secret を、proxy が client の通信に代わりに使うこと。
 _Avoid_: 差し込み、injection
 
+**拒否の記憶**:
+proxy の CA を信頼せず証明書を拒否した相手を、client・宛先・ClientHello の指紋の組で覚えたもの。覚えた組の通信には挿入せず、中身に触れずに中継する。proxy のメモリにだけあり、再起動で消える。コードでは `Refusals`。
+_Avoid_: ブラックリスト、除外リスト
+
 **セットアップ**:
 client の通信を proxy に流すために、client のあるホストで 1 回だけ行う準備。
 _Avoid_: 導入、インストール
