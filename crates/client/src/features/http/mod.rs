@@ -13,7 +13,6 @@ use macos as os;
 
 use crate::core::feature::Feature;
 use crate::core::join::Joined;
-use crate::core::steer::Steer;
 use std::fs;
 
 /// The proxy's CA for tools told by a variable.
@@ -26,7 +25,7 @@ impl Feature for Http {
         vec![("NODE_EXTRA_CA_CERTS".to_string(), CA_FILE.to_string())]
     }
 
-    fn connected(&self, _: &Steer, joined: &Joined, _: &[(String, String)]) {
+    fn connected(&self, joined: &Joined, _: &[(String, String)]) {
         if let Err(e) = fs::create_dir_all("/etc/kuroko").and_then(|_| fs::write(CA_FILE, &joined.ca_pem)) {
             eprintln!("kuroko-client: {CA_FILE}: {e}");
         }

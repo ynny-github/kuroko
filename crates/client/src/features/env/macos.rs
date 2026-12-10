@@ -2,7 +2,6 @@
 
 use super::shell;
 use crate::core::os::{launchctl, run};
-use crate::core::steer::Steer;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -11,13 +10,10 @@ const ENV_LAUNCHD: &str = "/etc/kuroko/env.launchd.sh";
 const AGENT: &str = "/Library/LaunchAgents/kuroko.client.env.plist";
 const AGENT_LABEL: &str = "kuroko.client.env";
 
-/// The user whose apps get the variables now: the steered one, or with --all whoever is at the screen.
-pub fn target(steer: &Steer) -> Option<String> {
-    let uid = match steer {
-        Steer::User(name) => run("/usr/bin/id", &["-u", name]),
-        Steer::All => run("/usr/bin/stat", &["-f", "%u", "/dev/console"]),
-    };
-    uid.ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
+/// The user whose apps get the variables now: whoever is at the screen.
+pub fn target() -> Option<String> {
+    run("/usr/bin/stat", &["-f", "%u", "/dev/console"])
+        .ok().map(|uid| uid.trim().to_string()).filter(|uid| !uid.is_empty() && uid != "0")
 }
 
 /// Only apps started after this see them, as with any launchd variable.
@@ -34,9 +30,9 @@ pub fn unset_running(uid: &str, names: &[String]) {
     }
 }
 
-/// Sets the variables again at each login: of the steered user, or with --all of everyone.
-pub fn persist(user: Option<(&str, &str)>, vars: &[(String, String)]) {
-    let written = fs::write(ENV_LAUNCHD, shell::launchd_script(user.map(|(_, uid)| uid), vars))
+/// Sets the variables again at each login, of everyone.
+pub fn persist(vars: &[(String, String)]) {
+    let written = fs::write(ENV_LAUNCHD, shell::launchd_script(vars))
         .and_then(|_| fs::write(AGENT, agent_plist()))
         .and_then(|_| fs::set_permissions(AGENT, fs::Permissions::from_mode(0o644)));
     if let Err(e) = written {
@@ -44,7 +40,7 @@ pub fn persist(user: Option<(&str, &str)>, vars: &[(String, String)]) {
     }
 }
 
-pub fn unpersist(_: Option<&str>) {
+pub fn unpersist() {
     for file in [AGENT, ENV_LAUNCHD] {
         let _ = fs::remove_file(file);
     }

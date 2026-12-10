@@ -1,4 +1,4 @@
-//! What to run when the steered users' environment changes (ADR 0013).
+//! What to run when the host's environment changes (ADR 0013).
 
 use serde::Deserialize;
 use std::process::Command;
@@ -11,14 +11,13 @@ pub struct Hooks {
     pub env_changed: Option<String>,
 }
 
-/// Runs `command` with the changed names and the steered user, and waits for it. Not with
+/// Runs `command` with the changed names, and waits for it. Not with
 /// the proxy's values: a root shell obeys some variables (`SHELLOPTS`, `PS4`), which would
 /// hand the proxy root on the host (ADR 0013). The values are in env.sh for the hook to read.
-pub fn run(command: &str, user: Option<&str>, changed: &[String]) -> Result<(), String> {
+pub fn run(command: &str, changed: &[String]) -> Result<(), String> {
     let out = Command::new("/bin/sh")
         .args(["-c", command])
         .env("KUROKO_CHANGED", changed.join(" "))
-        .env("KUROKO_USER", user.unwrap_or_default())
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -48,19 +47,17 @@ mod tests {
     }
 
     #[test]
-    fn the_hook_sees_the_changes_and_the_user_but_not_the_proxys_values() {
+    fn the_hook_sees_the_changes_but_not_the_proxys_values() {
         let out = std::env::temp_dir().join(format!("kuroko-hook-{}", std::process::id()));
-        let command = format!(r#"printf '%s|%s|%s' "$KUROKO_CHANGED" "$KUROKO_USER" "${{A-unset}}" > {}"#, out.display());
-        run(&command, Some("agent"), &["A".into(), "GONE".into()]).unwrap();
-        assert_eq!(std::fs::read_to_string(&out).unwrap(), "A GONE|agent|unset");
-        run(&command, None, &[]).unwrap();
-        assert!(std::fs::read_to_string(&out).unwrap().starts_with("||"), "--all passes an empty KUROKO_USER");
+        let command = format!(r#"printf '%s|%s' "$KUROKO_CHANGED" "${{A-unset}}" > {}"#, out.display());
+        run(&command, &["A".into(), "GONE".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "A GONE|unset");
         std::fs::remove_file(&out).unwrap();
     }
 
     #[test]
     fn a_failing_hook_reports_its_status_and_stderr() {
-        let e = run("echo broken >&2; exit 3", None, &[]).unwrap_err();
+        let e = run("echo broken >&2; exit 3", &[]).unwrap_err();
         assert!(e.contains('3') && e.contains("broken"), "{e}");
     }
 }

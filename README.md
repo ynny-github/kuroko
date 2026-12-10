@@ -74,17 +74,14 @@ kuroko invite /path/to/kuroko.toml agent-mac [address]
 ```
 
 `[address]` は client から proxy に届くアドレスで、省略すると `listen` を使います。
-client の側では、どの通信を proxy に流すかを選んでセットアップします(macOS と Linux)。招待は標準入力から渡します。コマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
+client の側では、そのホストの全通信を proxy に流すようにセットアップします(macOS と Linux)。人が普段使うマシンでエージェントを動かすときは、エージェントを VM に入れ、VM の中で client をセットアップします(ADR 0016)。招待は標準入力から渡します。コマンドの引数に書かないでください。同じマシンのほかのユーザーから読めます。
 
 ```sh
-# エージェントのユーザー(agent)の通信だけを流す
-kuroko invite kuroko.toml agent-mac | sudo kuroko-client setup --user agent
-
 # このホストの全通信を流す(警告と確認が出る。--yes で省ける)
-kuroko invite kuroko.toml agent-mac 192.168.64.1:7000 | sudo kuroko-client setup --all
+kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client setup
 
 # 再起動の後など、参加し直すとき
-kuroko invite kuroko.toml agent-mac | sudo kuroko-client join
+kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join
 
 # やめるとき
 sudo kuroko-client uninstall
@@ -92,14 +89,16 @@ sudo kuroko-client uninstall
 
 別のホストの client には、招待を ssh などで流し込みます(`kuroko invite ... | ssh client-host sudo kuroko-client join`)。
 
+以前の版で `setup --user` を使ったホストでは、新しい版に上げる前に、その版の `sudo kuroko-client uninstall` を実行してください。新しい版は `--user` で置いたファイル(ユーザーのホームの fish と environment.d の設定)を消せません。
+
 `setup` は次を行います。
 
 - `kuroko-client` を `/usr/local/libexec/kuroko-client` に置き、macOS では launchd、Linux では systemd(`kuroko-client.service`)に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
 - macOS では、pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
-- Linux では、nftables の `inet kuroko` テーブルで選んだ通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。`--all` では、コンテナや VM のようにホストが転送する通信も流す([ADR 0015](docs/adr/0015-steer-forwarded-traffic-with-all.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、選んだ通信は proxy を通らずに外へ出ます。`kuroko-client` を再起動すると規則が戻ります。
+- Linux では、nftables の `inet kuroko` テーブルでホストの通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。コンテナや VM のようにホストが転送する通信も流す([ADR 0015](docs/adr/0015-steer-forwarded-traffic-with-all.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、ホストの通信は proxy を通らずに外へ出ます。`kuroko-client` を再起動すると規則が戻ります。
 - 招待を、root だけが開けるソケット(`/var/run/kuroko-client.sock`)で常駐の `kuroko-client` に渡し、参加する。
 
-参加している間だけ、選んだ通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、選んだ通信は止まり、proxy を通らずに外へ出ることはありません。
+参加している間だけ、ホストの通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、ホストの通信は止まり、proxy を通らずに外へ出ることはありません。
 
 - client の鍵はメモリの上だけにあり、常駐の `kuroko-client` が止まると消えます。その後は、招待からやり直します。
 - 接続が切れても、同じ鍵で接続し直します。proxy を再起動しても参加は続きます。
@@ -107,11 +106,9 @@ sudo kuroko-client uninstall
 - 参加を取り消すと、接続中のものも数秒で切れ、その client の通信は止まります。
 - IPv4 と IPv6 の両方を proxy に流します。リンクローカル(`fe80::/10`)宛ての IPv6 は、TUN 越しに返事を受け取れないため拒否します。
 - 参加していない間の IPv6 はすぐ拒否されますが、macOS の IPv4 は時間切れで失敗します。Linux ではどちらもすぐ拒否されます。
-- macOS の `--all` では、参加している間、ホストのすべてのネットワークサービスの名前解決サーバーを `10.209.0.2`(TUN の先)に向けます。元の設定は `/var/db/kuroko-client.dns` に控え、`uninstall` で戻します。この設定は DHCP の更新やネットワークの切り替えでも保たれますが、`ipconfig set` のような低レベルの命令で設定し直すと外れます。
+- macOS では、参加している間、ホストのすべてのネットワークサービスの名前解決サーバーを `10.209.0.2`(TUN の先)に向けます。元の設定は `/var/db/kuroko-client.dns` に控え、`uninstall` で戻します。この設定は DHCP の更新やネットワークの切り替えでも保たれますが、`ipconfig set` のような低レベルの命令で設定し直すと外れます。
 - 入ってくる接続とその返事は、proxy を通さずそのまま通します。エージェントが待ち受けを開き、外からの接続への返事として情報を出すことは防げません。
-- `--user` では、名前解決は制御できません。macOS では OS の共通のサービスが、Ubuntu などでは systemd-resolved が、どのユーザーの名前解決も行うためです。拒否リストは接続の段階でだけ効き、名前を引くだけで情報を外へ出すことは防げません。名前解決まで制御するなら、エージェントを VM かコンテナに入れて `--all` を使ってください([ADR 0005](docs/adr/0005-user-mode-leaves-name-resolution-uncontrolled.md))。
-- Linux の `--user` では、rootful の docker のコンテナの通信は流れません。どのユーザーの通信か見分けられないためです。流し分けるユーザーを docker グループに入れないでください。docker を使えるユーザーは root と同じことができ、kuroko の設定も書き換えられます。
-- `--all` は、proxy と同じホストでは使えません。proxy 自身の通信が TUN に戻ってしまうためです。また、招待のアドレスは IP で書く必要があります。参加するまで名前解決もできないためです。
+- client は、proxy と同じホストでは使えません。proxy 自身の通信が TUN に戻ってしまうためです。また、招待のアドレスは IP で書く必要があります。参加するまで名前解決もできないためです。
 
 ```sh
 kuroko revoke /path/to/kuroko.toml agent-mac
@@ -154,7 +151,7 @@ deny = ["gist.github.com", "*.tracker.example"]
 | DNS(UDP の 53 番、宛先は問わない) | kuroko が答える。A には仮のアドレス(`198.18.0.0/15`)を、AAAA には仮のアドレス(`2001:2::/48`)を返す。どのポートでも許されない名前には「存在しない」を返す。それ以外の種類には空の答えを返す |
 | 仮のアドレスへの TCP / UDP | 対応するホスト名とポートを `[network]` で判定し、許されれば kuroko が自分で名前解決して中継する |
 | それ以外の IP への TCP / UDP | IP の範囲の `allow` に当てはまる場合だけ中継する |
-| ICMP | 外への ping を止める。ただし macOS の `--user` では止められない(pf がユーザーを見分けられない) |
+| ICMP | 外への ping を止める |
 
 - `*.example.com` はサブドメインだけに一致し、`example.com` 自体には一致しません。
 - IPv4 と IPv6 の両方を扱います。外へつなぐときは、名前解決の結果を返ってきた順に試します。
@@ -211,10 +208,9 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 | | 参加したときに、動いているセッションへ | ログインのたびに読まれる場所 |
 |---|---|---|
 | macOS | `launchctl setenv` | `/Library/LaunchAgents/kuroko.client.env.plist`(`/etc/kuroko/env.launchd.sh` を実行する) |
-| Linux(systemd) | `systemctl --user daemon-reload`(下の environment.d を読み直させる) | `--user` はそのユーザーの `~/.config/environment.d/kuroko.conf`、`--all` は `/etc/environment.d/kuroko.conf` |
+| Linux(systemd) | `systemctl --user daemon-reload`(下の environment.d を読み直させる) | `/etc/environment.d/kuroko.conf` |
 
-- `--user` では流し分けたユーザーにだけ入れます。`--all` では、macOS は画面の前にいるユーザーに、Linux はユーザーのサービスが動いている全員に入れます。ログインのたびに読まれる場所は、全員に効きます。
-- Linux で、`--user` のユーザーがログインしていないときは、ファイルだけを書きます。次にログインしたときから効きます。systemd のない Linux では、どちらも行いません。
+- 参加したときには、macOS は画面の前にいるユーザーに、Linux はユーザーのサービスが動いている全員に入れます。ログインのたびに読まれる場所は、全員に効きます。systemd のない Linux では、どちらも行いません。
 - すでに動いているプログラムには届きません。常駐のサービスは、下のフックなどで再起動してください。
 
 #### 値が変わったときにコマンドを実行する
@@ -228,16 +224,15 @@ env_changed = "/usr/local/bin/restart-agents"
 
 フックには、次の環境変数が渡ります。
 
-- `KUROKO_CHANGED`: 変わった変数の名前(空白区切り。消えた名前も含む)。流し分ける相手が変わったときは、すべての名前
-- `KUROKO_USER`: `--user` のユーザー名(`--all` では空)
+- `KUROKO_CHANGED`: 変わった変数の名前(空白区切り。消えた名前も含む)。macOS で画面の前にいるユーザーが変わったときは、すべての名前
 
 新しい値そのものは渡しません。root のシェルに proxy の送った変数を入れると、乗っ取られた proxy に root の権限を与えることになるためです。値が要るときは `/etc/kuroko/env.sh` を読んでください。
 
 ```sh
 #!/bin/sh
-# Linux で、エージェントのユーザーの IDE のサーバーを再起動する例
+# Linux で、agent というユーザーの IDE のサーバーを再起動する例
 case " $KUROKO_CHANGED " in
-  *" CLAUDE_CODE_OAUTH_TOKEN "*) systemctl --user -M "$KUROKO_USER@" restart my-ide-server ;;
+  *" CLAUDE_CODE_OAUTH_TOKEN "*) systemctl --user -M agent@ restart my-ide-server ;;
 esac
 ```
 
@@ -264,7 +259,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 
 - proxy を動かすユーザーで、先に `claude` を起動して `/login` を済ませておきます。proxy はそのログインを macOS ではキーチェーンから、ほかの OS では `~/.claude/.credentials.json` から読みます。ログインがなければ proxy は起動しません。
 - proxy は `api.anthropic.com` と `mcp-proxy.anthropic.com` への要求の `Authorization` を、そのログインのトークンで上書きします。
-- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-client` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env.sh`(zsh と bash)と `/etc/kuroko/env.fish` に書きます。zsh は `/etc/zshenv`、bash は `/etc/bashrc` に足した 1 行から読み、`--user` のときは流し分けたユーザーの uid のときだけ読みます。fish は、`--user` ではそのユーザーの `~/.config/fish/conf.d/kuroko.fish`、`--all` では `/usr/local/share/fish/vendor_conf.d/kuroko.fish` から読みます。シェルを通らずに起動するプログラムには、OS のユーザーごとの環境で渡します(上の「シェルを通らずに起動するプログラムに環境変数を渡す」)。対話のシェルはプロンプトのたびに読み直すので、開いたままのシェルでも次のコマンドから新しい値が効きます。すでに動いているプログラムには届きません。
+- client には、参加や再接続のたびに `CLAUDE_CODE_OAUTH_TOKEN`(ダミー)、`CLAUDE_CODE_OAUTH_SCOPES`、`CLAUDE_CODE_SUBSCRIPTION_TYPE`、`CLAUDE_CODE_RATE_LIMIT_TIER` が届きます。`kuroko-client` はこれに `NODE_EXTRA_CA_CERTS`(`/etc/kuroko/ca.pem` に書いた proxy の CA。キーチェーンへの登録の承認は要らない)を足して `/etc/kuroko/env.sh`(zsh と bash)と `/etc/kuroko/env.fish` に書きます。zsh は `/etc/zshenv`、bash は `/etc/bashrc` に足した 1 行から読みます。fish は `/usr/local/share/fish/vendor_conf.d/kuroko.fish` から読みます。シェルを通らずに起動するプログラムには、OS のユーザーごとの環境で渡します(上の「シェルを通らずに起動するプログラムに環境変数を渡す」)。対話のシェルはプロンプトのたびに読み直すので、開いたままのシェルでも次のコマンドから新しい値が効きます。すでに動いているプログラムには届きません。
 - トークンの期限が 5 分を切ると、proxy は proxy のユーザーで `claude mcp list` を実行し、Claude Code にトークンを更新させます。`claude` に `PATH` が通っている必要があります。
 - 設定を変えたら proxy を再起動します。client は再接続したときに新しい環境変数を受け取ります。
 
@@ -294,8 +289,8 @@ client の ssh には、proxy が ssh-agent として見えます(ADR 0009)。�
 
 - **鍵は client 専用のものを作り、client に入らせたいホストにだけ登録してください。** proxy は接続先を確かめずに署名するので、鍵が使える範囲は、鍵を登録した場所そのものです。普段使いの鍵を渡すと、それが登録されたすべてのホストに入れます。GitHub のアカウントに登録した鍵は、そのアカウントが触れるすべてのリポジトリに使えます。リポジトリで絞るなら deploy key を使います。
 - 署名するのは SSH のログインだけです。コミットなどほかのデータへの署名、鍵の追加、削除、ロック、転送された agent からの依頼は断ります。
-- `kuroko-client` は、流し分けたユーザーだけが使えるソケット `/var/run/kuroko/ssh-agent.sock` を作り、`SSH_AUTH_SOCK` をそこに向けます。
-- `kuroko-client` は、流し分けたユーザーの ssh に `ProxyCommand` で `kuroko-client ssh-connect %h %p` を使わせます(`/etc/ssh/ssh_config.d/kuroko.conf`)。ssh の接続先の名前が proxy に届き、proxy はその名前とポートを `[network]` で判定してつなぎます。この道を通らない直接の接続は、IP の範囲の `allow` になければ拒否されます。ほかの `ProxyCommand` や `-J` とは組み合わせにくくなります。
+- `kuroko-client` は、ホストのどのユーザーも使えるソケット `/var/run/kuroko/ssh-agent.sock` を作り、`SSH_AUTH_SOCK` をそこに向けます。
+- `kuroko-client` は、ホストのすべての ssh に `ProxyCommand` で `kuroko-client ssh-connect %h %p` を使わせます(`/etc/ssh/ssh_config.d/kuroko.conf`)。ssh の接続先の名前が proxy に届き、proxy はその名前とポートを `[network]` で判定してつなぎます。この道を通らない直接の接続は、IP の範囲の `allow` になければ拒否されます。ほかの `ProxyCommand` や `-J` とは組み合わせにくくなります。
 
 ## テスト
 

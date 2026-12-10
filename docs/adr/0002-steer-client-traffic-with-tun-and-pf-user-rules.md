@@ -1,5 +1,7 @@
 # client の通信は、TUN と pf のユーザー条件で proxy に流す
 
+> ユーザー条件で流し分けることは [ADR 0016](0016-steer-only-the-whole-host.md) で取りやめた。今はホストの全通信を流す。
+
 client の通信を、環境変数や各ツールの設定によらず proxy に流す必要がある(R2)。macOS の native では、`kuroko-client` が TUN を作り、pf の `route-to` 規則で対象のユーザーの外向きの TCP と UDP をその TUN に向ける。規則は `/etc/pf.conf` を書き換えず、既存の `com.apple/*` の下の anchor に読み込む。macOS 26.5 の VM で、proxy の設定を持たないユーザーの HTTP、HTTPS、大きな転送が proxy を通り、応答も元の接続に戻り、対象外のユーザーの通信は影響を受けないことを確かめた。
 
 ## Considered Options

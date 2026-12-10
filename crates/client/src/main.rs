@@ -1,15 +1,14 @@
 //! The client side. `setup` installs a resident carrier (run by the OS at boot)
-//! and steers the chosen traffic into it; the carrier creates a TUN, joins the
+//! and steers the whole host's traffic into it; the carrier creates a TUN, joins the
 //! proxy with a one-time invitation, and carries the TUN's packets there. Its
 //! key exists only in memory: after the carrier restarts, invite it again.
 //!
-//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-client setup --user agent
-//!   kuroko invite kuroko.toml agent-mac | sudo kuroko-client join     (after a reboot)
+//!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client setup
+//!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join     (after a reboot)
 
 use kuroko_shared::join::Invitation;
 use kuroko_client::core::daemon;
 use kuroko_client::core::feature::Feature;
-use kuroko_client::core::steer::parse_steer;
 use kuroko_client::features::env::hook::Hooks;
 use serde::Deserialize;
 use std::fs;
@@ -18,15 +17,19 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage:
-  sudo kuroko-client setup (--user <name> | --all [--yes])  install, then join with the invitation on stdin
-  sudo kuroko-client join                                   join again, e.g. after a reboot, with the invitation on stdin
-  sudo kuroko-client uninstall                              remove everything setup installed
-  kuroko-client daemon (--user <name> | --all)              started by the OS; not for direct use
-  kuroko-client ssh-connect <host> <port>                   run by ssh (ProxyCommand); not for direct use
+  sudo kuroko-client setup [--yes]           install, then join with the invitation on stdin
+  sudo kuroko-client join                    join again, e.g. after a reboot, with the invitation on stdin
+  sudo kuroko-client uninstall               remove everything setup installed
+  kuroko-client daemon                       started by the OS; not for direct use
+  kuroko-client ssh-connect <host> <port>    run by ssh (ProxyCommand); not for direct use
 
---user <name> sends only that OS user's traffic through the proxy.
---all sends the whole host's traffic through it, your own included.
-Until the carrier has joined, that traffic is blocked rather than let out directly.";
+The whole host's traffic goes through the proxy, your own included. Until the
+carrier has joined, it is blocked rather than let out directly. To confine an
+agent on a machine you use yourself, run it in a VM and set up kuroko-client there.";
+
+/// What earlier versions took; they now only explain what changed (ADR 0016).
+const GONE: &str = "--user and --all are gone: kuroko-client always steers the whole host (ADR 0016).
+If this host was set up with --user, run `uninstall` with the version that set it up first.";
 
 /// Never from the command line: other users can read a process's arguments.
 pub fn read_invitation() -> Result<Invitation, String> {
@@ -39,7 +42,7 @@ pub fn read_invitation() -> Result<Invitation, String> {
     line.parse()
 }
 
-/// The client's own settings: what may change at any time. Steering stays a `setup` argument (ADR 0013).
+/// The client's own settings: what may change at any time.
 const CONFIG: &str = "/etc/kuroko/client.toml";
 
 #[derive(Deserialize, Default, Debug)]
@@ -86,12 +89,12 @@ fn features() -> Arc<Vec<Arc<dyn Feature>>> {
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let steer = |rest: &[&str]| parse_steer(rest).map_err(|e| format!("{e}\n\n{USAGE}"));
+    if args.iter().any(|arg| matches!(*arg, "--user" | "--all")) {
+        return Err(format!("{GONE}\n\n{USAGE}"));
+    }
     match args.split_first() {
-        Some((&"setup", rest)) => {
-            let (steer, yes) = steer(rest)?;
-            daemon::setup(steer, yes, read_invitation, &features()).await
-        }
+        Some((&"setup", [])) => daemon::setup(false, read_invitation, &features()).await,
+        Some((&"setup", ["--yes"])) => daemon::setup(true, read_invitation, &features()).await,
         Some((&"join", [])) => daemon::join(read_invitation()?, &features()).await,
         Some((&"uninstall", [])) => {
             daemon::uninstall(&features())?;
@@ -100,7 +103,7 @@ async fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Some((&"daemon", rest)) => daemon::daemon(steer(rest)?.0, features()).await,
+        Some((&"daemon", [])) => daemon::daemon(features()).await,
         Some((&"ssh-connect", [host, port])) => {
             kuroko_client::features::ssh::connect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await
         }

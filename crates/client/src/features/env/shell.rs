@@ -1,4 +1,4 @@
-//! The proxy's environment list as scripts the steered users' shells read (ADR 0008),
+//! The proxy's environment list as scripts the host's shells read (ADR 0008),
 //! and as what systemd and launchd read at login (ADR 0013).
 
 /// A script for zsh and bash that sets `vars`, unsets `removed`, and in an
@@ -31,9 +31,9 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', r"'\''"))
 }
 
-/// A script that hands `vars` to launchd for the apps of whoever logs in, or with `uid` only of that user.
-pub fn launchd_script(uid: Option<&str>, vars: &[(String, String)]) -> String {
-    let mut script = uid.map(|uid| format!("[ \"$(id -u)\" = {uid} ] || exit 0\n")).unwrap_or_default();
+/// A script that hands `vars` to launchd for the apps of whoever logs in.
+pub fn launchd_script(vars: &[(String, String)]) -> String {
+    let mut script = String::new();
     for (name, value) in vars {
         script += &format!("/bin/launchctl setenv {name} {}\n", quote(value));
     }
@@ -121,13 +121,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn launchd_script_quotes_values_and_checks_the_uid() {
-        let script = launchd_script(Some("502"), &[("A".into(), TRICKY.into())]);
-        assert!(script.starts_with("[ \"$(id -u)\" = 502 ] || exit 0\n"));
+    fn launchd_script_quotes_values() {
+        let script = launchd_script(&[("A".into(), TRICKY.into())]);
         // Replace launchctl with printf to see what it would get.
-        let shown = script.replace("/bin/launchctl setenv", "printf '%s=%s'").replace("[ \"$(id -u)\" = 502 ] || exit 0\n", "");
+        let shown = script.replace("/bin/launchctl setenv", "printf '%s=%s'");
         assert_eq!(run("/bin/sh", &["-c"], &shown).unwrap(), format!("A={TRICKY}"));
-        assert!(!launchd_script(None, &[]).contains("id -u"));
     }
 
     #[test]

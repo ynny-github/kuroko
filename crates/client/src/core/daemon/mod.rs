@@ -19,7 +19,7 @@ use macos as service;
 use crate::core::carrier::carry;
 use crate::core::feature::{Feature, Features, connected};
 use crate::core::join::{JoinError, Joined, connect};
-use crate::core::steer::{ADDRESS, PEER, Steer};
+use crate::core::steer::{ADDRESS, PEER};
 use futures::StreamExt;
 use kuroko_shared::join::identity::Identity;
 use kuroko_shared::join::{Hello, Invitation};
@@ -43,8 +43,8 @@ type TunFramed = tokio_util::codec::Framed<tun::AsyncDevice, tun::TunPacketCodec
 
 /// The resident carrier: holds the TUN, waits for invitations on the socket, and
 /// keeps one session with the proxy.
-pub async fn daemon(steer: Steer, features: Features) -> Result<(), String> {
-    let pf = Arc::new(os::Steering::start(steer.clone())?);
+pub async fn daemon(features: Features) -> Result<(), String> {
+    let pf = Arc::new(os::Steering::start()?);
     let mut config = tun::Configuration::default();
     config.address(ADDRESS).destination(PEER.parse::<std::net::Ipv4Addr>().unwrap()).netmask((255, 255, 255, 252)).up();
     let device = tun::create_as_async(&config).map_err(|e| format!("tun: {e}"))?;
@@ -57,7 +57,7 @@ pub async fn daemon(steer: Steer, features: Features) -> Result<(), String> {
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
     eprintln!("kuroko-client: {tun_name} ready, waiting for an invitation on {SOCKET}");
     for feature in features.iter() {
-        feature.start(&steer)?;
+        feature.start()?;
     }
 
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
@@ -83,7 +83,7 @@ pub async fn daemon(steer: Steer, features: Features) -> Result<(), String> {
                             old.abort();
                             let _ = old.await;
                         }
-                        match start(invitation, &steer, &features, pf.clone(), tun.clone(), tun_name.clone()).await {
+                        match start(invitation, &features, pf.clone(), tun.clone(), tun_name.clone()).await {
                             Ok((handle, joined)) => {
                                 session = Some(handle);
                                 // The CA follows on the next lines, for `join` to trust.
@@ -102,23 +102,17 @@ pub async fn daemon(steer: Steer, features: Features) -> Result<(), String> {
 /// Joins with the invitation, then hands the connection to a session task.
 async fn start(
     invitation: Invitation,
-    steer: &Steer,
     features: &Features,
     pf: Arc<os::Steering>,
     tun: Arc<tokio::sync::Mutex<TunFramed>>,
     tun_name: String,
 ) -> Result<(JoinHandle<()>, Joined), String> {
-    let proxy = match steer {
-        // shortcut: --all needs the proxy as an IP, since name lookups are blocked until joined; resolve it first if names are wanted
-        Steer::All => {
-            let address: SocketAddr = invitation.address.parse().map_err(|_| "with --all the invitation's address must be an IP and port")?;
-            if address.ip().is_loopback() {
-                return Err("--all cannot be used on the proxy's own host: the proxy's traffic would loop back into it".into());
-            }
-            Some(address)
-        }
-        Steer::User(_) => None,
-    };
+    // shortcut: the proxy must be an IP, since name lookups are blocked until joined; resolve it first if names are wanted
+    let proxy: SocketAddr = invitation.address.parse().map_err(|_| "the invitation's address must be an IP and port")?;
+    if proxy.ip().is_loopback() {
+        return Err("kuroko-client cannot be used on the proxy's own host: the proxy's traffic would loop back into it".into());
+    }
+    let proxy = Some(proxy);
     pf.set(None, proxy)?;
     let me = Identity::generate();
     let (stream, joined) = match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Join(&invitation.secret)).await {
@@ -129,8 +123,8 @@ async fn start(
         }
     };
     pf.set(Some(&tun_name), proxy)?;
-    connected(features, steer, &joined);
-    let (steer, features) = (steer.clone(), features.clone());
+    connected(features, &joined);
+    let features = features.clone();
     let handle = tokio::spawn(async move {
         let mut guard = tun.lock().await;
         let (mut to_tun, mut from_tun) = (&mut *guard).split();
@@ -147,7 +141,7 @@ async fn start(
             match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Resume).await {
                 Ok((live, joined)) => {
                     eprintln!("kuroko-client: reconnected");
-                    connected(&features, &steer, &joined);
+                    connected(&features, &joined);
                     stream = Some(live);
                 }
                 Err(JoinError::Refused(reason)) => {
@@ -197,36 +191,26 @@ fn confirm(question: &str) -> bool {
 }
 
 /// `invitation` reads it when it is needed, after the checks and the confirmation.
-pub async fn setup(steer: Steer, yes: bool, invitation: impl FnOnce() -> Result<Invitation, String>, features: &[Arc<dyn Feature>]) -> Result<(), String> {
+pub async fn setup(yes: bool, invitation: impl FnOnce() -> Result<Invitation, String>, features: &[Arc<dyn Feature>]) -> Result<(), String> {
     if !is_root() {
         return Err("setup needs root: run it with sudo".into());
     }
-    match &steer {
-        Steer::User(name) => {
-            let exists = Command::new("/usr/bin/id").args(["-u", name]).output().is_ok_and(|o| o.status.success());
-            if !exists || name == "root" {
-                return Err(format!("{name}: no such user, or one that must not be steered"));
-            }
-        }
-        Steer::All => {
-            eprintln!(
-                "warning: --all sends every user's traffic on this host through the proxy, including your own.\n\
-                 Until kuroko-client has joined, after every reboot for example, the whole host cannot reach the network."
-            );
-            if !yes && !confirm("continue?") {
-                return Err("cancelled; pass --yes to skip this question".into());
-            }
-        }
+    eprintln!(
+        "warning: kuroko-client sends every user's traffic on this host through the proxy, including your own.\n\
+         Until kuroko-client has joined, after every reboot for example, the whole host cannot reach the network."
+    );
+    if !yes && !confirm("continue?") {
+        return Err("cancelled; pass --yes to skip this question".into());
     }
     let invitation = invitation()?;
 
     service::remove();
-    os::prepare(&steer)?;
+    os::prepare()?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     fs::create_dir_all("/usr/local/libexec").map_err(|e| e.to_string())?;
     fs::copy(&me, BIN).map_err(|e| format!("{BIN}: {e}"))?;
     fs::set_permissions(BIN, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{BIN}: {e}"))?;
-    service::install(&steer)?;
+    service::install()?;
 
     for _ in 0..50 {
         if UnixStream::connect(SOCKET).await.is_ok() {
@@ -247,6 +231,6 @@ pub fn uninstall(features: &[Arc<dyn Feature>]) -> Result<(), String> {
     for path in [BIN, SOCKET] {
         let _ = fs::remove_file(path);
     }
-    eprintln!("removed kuroko-client; the steered traffic now goes out directly");
+    eprintln!("removed kuroko-client; the host's traffic now goes out directly");
     Ok(())
 }

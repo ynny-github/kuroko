@@ -2,15 +2,14 @@
 
 use super::BIN;
 use crate::core::os::run;
-use crate::core::steer::Steer;
 use std::fs;
 
 const UNIT: &str = "kuroko-client.service";
 const UNIT_FILE: &str = "/etc/systemd/system/kuroko-client.service";
 pub const LOG_HINT: &str = "journalctl -u kuroko-client";
 
-pub fn install(steer: &Steer) -> Result<(), String> {
-    fs::write(UNIT_FILE, unit(steer)).map_err(|e| format!("{UNIT_FILE}: {e}"))?;
+pub fn install() -> Result<(), String> {
+    fs::write(UNIT_FILE, unit()).map_err(|e| format!("{UNIT_FILE}: {e}"))?;
     run("/usr/bin/systemctl", &["daemon-reload"])?;
     run("/usr/bin/systemctl", &["enable", "--now", UNIT]).map(|_| ())
 }
@@ -23,11 +22,7 @@ pub fn remove() {
     }
 }
 
-fn unit(steer: &Steer) -> String {
-    let steer_args = match steer {
-        Steer::User(name) => format!("--user {name}"),
-        Steer::All => "--all".into(),
-    };
+fn unit() -> String {
     format!(
         "[Unit]\n\
          Description=kuroko-client: carries steered traffic to the kuroko proxy\n\
@@ -35,7 +30,7 @@ fn unit(steer: &Steer) -> String {
          Before=network-pre.target\n\
          Wants=network-pre.target\n\n\
          [Service]\n\
-         ExecStart={BIN} daemon {steer_args}\n\
+         ExecStart={BIN} daemon\n\
          Restart=always\n\n\
          [Install]\n\
          WantedBy=multi-user.target\n"
@@ -48,9 +43,8 @@ mod tests {
 
     #[test]
     fn the_unit_runs_the_installed_binary_as_a_daemon() {
-        let u = unit(&Steer::User("agent".into()));
-        assert!(u.contains("ExecStart=/usr/local/libexec/kuroko-client daemon --user agent"));
-        assert!(unit(&Steer::All).contains("daemon --all"));
+        let u = unit();
+        assert!(u.contains("ExecStart=/usr/local/libexec/kuroko-client daemon\n"));
         assert!(u.contains("Before=network-pre.target"));
     }
 }

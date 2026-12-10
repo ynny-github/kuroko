@@ -1,5 +1,5 @@
-//! The environment the proxy hands out (ADR 0008), loaded by the steered users'
-//! shells, and by programs started without one (ADR 0013).
+//! The environment the proxy hands out (ADR 0008), loaded by the host's shells,
+//! and by programs started without one (ADR 0013).
 
 pub mod hook;
 #[cfg(target_os = "linux")]

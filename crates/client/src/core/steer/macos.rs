@@ -1,8 +1,8 @@
-//! macOS: pf rules in the `com.apple/kuroko` anchor steer the chosen traffic into
-//! the TUN; /etc/pf.conf is left alone. With --all the host's name resolution is
-//! pointed at the proxy too (ADR 0005).
+//! macOS: pf rules in the `com.apple/kuroko` anchor steer the host's traffic into
+//! the TUN; /etc/pf.conf is left alone. The host's name resolution is pointed at
+//! the proxy too.
 
-use super::{ADDRESS6, PEER, Steer};
+use super::{ADDRESS6, PEER};
 use crate::core::os::run;
 use std::fs;
 use std::io::Write;
@@ -12,43 +12,37 @@ use std::sync::Mutex;
 
 const PF_TOKEN: &str = "/var/run/kuroko-client.pf-token";
 const ANCHOR: &str = "com.apple/kuroko";
-/// Where --all points the host's name resolution: it is routed into the TUN, where the proxy answers.
+/// Where the host's name resolution is pointed: it is routed into the TUN, where the proxy answers.
 const RESOLVER: &str = PEER;
 const SAVED_DNS: &str = "/var/db/kuroko-client.dns";
 
-/// The pf rules for one state of the carrier. Steered traffic is blocked unless
+/// The pf rules for one state of the carrier. The host's traffic is blocked unless
 /// the carrier has joined (`tun` is set), so nothing leaks while it is down.
-pub fn rules(steer: &Steer, tun: Option<&str>, proxy: Option<SocketAddr>) -> String {
-    let who = match steer {
-        Steer::User(name) => format!(" user {name}"),
-        Steer::All => String::new(),
-    };
+pub fn rules(tun: Option<&str>, proxy: Option<SocketAddr>) -> String {
     // Replies to connections that came in are outbound packets; a state made here
     // lets them through untouched. Ingress is not steered (see ADR 0004).
-    let mut rules = format!("pass in quick proto {{ tcp udp }} from any to any{who} keep state\n");
-    if let Steer::All = steer {
-        // Traffic that never leaves the local network, and that the proxy cannot carry.
-        rules += "pass out quick inet proto udp from any port 68 to any port 67\n";
-        rules += "pass out quick inet from any to { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 }\n";
-        rules += "pass out quick inet6 from any to ff00::/8\n";
-        // ping could carry data out past the proxy; pf cannot tell users apart for ICMP, so only --all stops it (ADR 0010).
-        rules += "block return out quick inet proto icmp icmp-type echoreq\n";
-        rules += "block return out quick inet6 proto icmp6 icmp6-type echoreq\n";
-    }
-    if let (Steer::All, Some(proxy)) = (steer, proxy) {
-        // With --all the carrier's own connection to the proxy is steered traffic too.
+    let mut rules = String::from("pass in quick proto { tcp udp } from any to any keep state\n");
+    // Traffic that never leaves the local network, and that the proxy cannot carry.
+    rules += "pass out quick inet proto udp from any port 68 to any port 67\n";
+    rules += "pass out quick inet from any to { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 }\n";
+    rules += "pass out quick inet6 from any to ff00::/8\n";
+    // ping could carry data out past the proxy (ADR 0010).
+    rules += "block return out quick inet proto icmp icmp-type echoreq\n";
+    rules += "block return out quick inet6 proto icmp6 icmp6-type echoreq\n";
+    if let Some(proxy) = proxy {
+        // The carrier's own connection to the proxy is the host's traffic too.
         rules += &format!("pass out quick proto tcp from any to {} port {}\n", proxy.ip(), proxy.port());
     }
     // A link-local peer is tied to its own interface: macOS drops a reply that comes
     // back through the TUN (tested on 26.5), so it cannot be carried and is refused.
-    rules += &format!("block return-icmp6 out quick inet6 proto {{ tcp udp }} from any to fe80::/10{who}\n");
+    rules += "block return-icmp6 out quick inet6 proto { tcp udp } from any to fe80::/10\n";
     if let Some(tun) = tun {
-        rules += &format!("pass out quick route-to ({tun} {PEER}) inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
-        rules += &format!("pass out quick route-to {tun} inet6 proto {{ tcp udp }} from any to ! ::1{who}\n");
+        rules += &format!("pass out quick route-to ({tun} {PEER}) inet proto {{ tcp udp }} from any to ! 127.0.0.0/8\n");
+        rules += &format!("pass out quick route-to {tun} inet6 proto {{ tcp udp }} from any to ! ::1\n");
     }
     // shortcut: no IPv4 block form fails a local connect at once (tested on macOS 26.5), so blocked IPv4 times out; answer from the TUN if that wait matters
-    rules += &format!("block return out quick inet proto {{ tcp udp }} from any to ! 127.0.0.0/8{who}\n");
-    rules += &format!("block return-icmp6 out quick inet6 proto {{ tcp udp }} from any to ! ::1{who}\n");
+    rules += "block return out quick inet proto { tcp udp } from any to ! 127.0.0.0/8\n";
+    rules += "block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1\n";
     rules
 }
 
@@ -70,13 +64,12 @@ fn pfctl(args: &[&str], input: Option<&str>) -> Result<String, String> {
 }
 
 pub struct Steering {
-    steer: Steer,
     lock: Mutex<()>,
 }
 
 impl Steering {
     /// Makes sure our anchor is evaluated, enables pf, and blocks steered traffic.
-    pub fn start(steer: Steer) -> Result<Steering, String> {
+    pub fn start() -> Result<Steering, String> {
         let has_anchor = |rules: &str| rules.contains("anchor \"com.apple/*\"");
         if !has_anchor(&pfctl(&["-s", "rules"], None)?) {
             pfctl(&["-f", "/etc/pf.conf"], None)?;
@@ -89,14 +82,14 @@ impl Steering {
         if let Some(token) = enabled.lines().find_map(|line| line.strip_prefix("Token : ")) {
             fs::write(PF_TOKEN, token.trim()).map_err(|e| format!("{PF_TOKEN}: {e}"))?;
         }
-        let pf = Steering { steer, lock: Mutex::new(()) };
+        let pf = Steering { lock: Mutex::new(()) };
         pf.set(None, None)?;
         Ok(pf)
     }
 
     pub fn set(&self, tun: Option<&str>, proxy: Option<SocketAddr>) -> Result<(), String> {
         let _held = self.lock.lock().unwrap();
-        pfctl(&["-a", ANCHOR, "-f", "-"], Some(&rules(&self.steer, tun, proxy))).map(|_| ())
+        pfctl(&["-a", ANCHOR, "-f", "-"], Some(&rules(tun, proxy))).map(|_| ())
     }
 }
 
@@ -105,12 +98,9 @@ pub fn tun_ready(name: &str) -> Result<(), String> {
     run("/sbin/ifconfig", &[name, "inet6", ADDRESS6, "prefixlen", "64"]).map(|_| ())
 }
 
-/// At setup. Name lookups go out from a shared system service, so only --all can steer them (ADR 0005).
-pub fn prepare(steer: &Steer) -> Result<(), String> {
-    match steer {
-        Steer::All => point_dns_at_proxy(),
-        Steer::User(_) => restore_dns(),
-    }
+/// At setup. Name lookups go out from a shared system service; pointing it at the proxy steers them.
+pub fn prepare() -> Result<(), String> {
+    point_dns_at_proxy()
 }
 
 /// At uninstall: our rules go, and pf and name resolution are as they were.
@@ -135,7 +125,7 @@ fn network_services() -> Result<Vec<String>, String> {
     Ok(listed.lines().skip(1).filter(|l| !l.starts_with('*') && !l.is_empty()).map(str::to_string).collect())
 }
 
-/// --all: sends the host's name resolution to the proxy. The previous servers are
+/// Sends the host's name resolution to the proxy. The previous servers are
 /// saved once, so a second setup does not save our own setting as the original.
 /// The setting overrides what DHCP hands out, and stays across reboots until uninstall.
 fn point_dns_at_proxy() -> Result<(), String> {
@@ -171,42 +161,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn not_joined_blocks_only_the_steered_user() {
-        let r = rules(&Steer::User("agent".into()), None, None);
+    fn not_joined_blocks_everything_leaving() {
+        let r = rules(None, None);
         assert!(!r.contains("route-to"));
-        assert!(r.contains("block return out quick inet proto { tcp udp } from any to ! 127.0.0.0/8 user agent"));
-        assert!(r.contains("block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1 user agent"));
+        assert!(r.contains("block return out quick inet proto { tcp udp } from any to ! 127.0.0.0/8\n"));
+        assert!(r.contains("block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1\n"));
     }
     #[test]
     fn replies_to_incoming_connections_get_a_state_first() {
-        for steer in [Steer::User("agent".into()), Steer::All] {
-            let r = rules(&steer, Some("utun4"), None);
-            assert!(r.starts_with("pass in quick proto { tcp udp } from any to any"), "{r}");
-            assert!(r.lines().next().unwrap().ends_with("keep state"));
-        }
-        assert!(!rules(&Steer::User("agent".into()), None, None).contains("port 67"), "--user leaves DHCP to root anyway");
+        let r = rules(Some("utun4"), None);
+        assert_eq!(r.lines().next().unwrap(), "pass in quick proto { tcp udp } from any to any keep state");
     }
     #[test]
     fn joined_routes_before_blocking() {
-        let r = rules(&Steer::User("agent".into()), Some("utun4"), None);
+        let r = rules(Some("utun4"), None);
         let route = r.find("route-to (utun4 10.209.0.2)").unwrap();
-        assert!(route < r.find("block return out").unwrap(), "pf takes the first quick match, so routing must come first");
+        assert!(route < r.find("block return out quick inet proto { tcp").unwrap(), "pf takes the first quick match, so routing must come first");
         let route6 = r.find("route-to utun4 inet6").unwrap();
         assert!(r.find("to fe80::/10").unwrap() < route6, "link-local is refused before IPv6 is routed");
         assert!(route6 < r.find("block return-icmp6 out quick inet6 proto { tcp udp } from any to ! ::1").unwrap());
-        assert!(!r.contains("pass out quick inet proto tcp from any to"), "--user needs no hole for the proxy");
     }
     #[test]
-    fn all_lets_the_carrier_reach_the_proxy_and_steers_everyone() {
+    fn the_carrier_reaches_the_proxy_and_local_traffic_stays_local() {
         let proxy: SocketAddr = "192.168.64.1:7000".parse().unwrap();
-        let r = rules(&Steer::All, Some("utun4"), Some(proxy));
+        let r = rules(Some("utun4"), Some(proxy));
         assert!(r.contains("pass out quick proto tcp from any to 192.168.64.1 port 7000\n"));
         assert!(r.contains("pass out quick inet6 from any to ff00::/8"), "IPv6 multicast must not be steered");
         assert!(r.contains("port 68 to any port 67"), "DHCP must not be steered");
         assert!(r.contains("224.0.0.0/4"), "multicast must not be steered");
         assert!(r.find("port 67").unwrap() < r.find("route-to").unwrap());
-        assert!(!r.contains(" user "));
         assert!(r.contains("block return out quick inet proto icmp icmp-type echoreq"));
-        assert!(!rules(&Steer::User("agent".into()), None, None).contains("icmp-type"), "--user cannot stop ICMP");
     }
 }
