@@ -17,33 +17,47 @@ const ROUTES: &str = "209";
 /// The nftables table for one state of the carrier, replacing the previous one in
 /// one transaction. `uid` is the steered user's, None with --all.
 pub fn rules(uid: Option<u32>, tun: Option<&str>, proxy: Option<SocketAddr>) -> String {
-    let who = uid.map(|uid| format!("meta skuid {uid} ")).unwrap_or_default();
-    let mut chain = String::from("type route hook output priority mangle; policy accept;\n");
-    chain += "oifname \"lo\" accept\n";
+    // What is steered, from either way in: marked for the TUN once joined, refused until then.
+    let mut classify = String::new();
     // Replies to connections that came in are left alone: ingress is not steered (ADR 0004).
-    chain += "ct direction reply accept\n";
+    classify += "ct direction reply accept\n";
     if uid.is_none() {
         // Traffic that never leaves the local network, and that the proxy cannot carry.
-        chain += "udp sport 68 udp dport 67 accept\n";
-        chain += "ip daddr { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 } accept\n";
-        chain += "ip6 daddr ff00::/8 accept\n";
+        classify += "udp sport 68 udp dport 67 accept\n";
+        classify += "ip daddr { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 } accept\n";
+        classify += "ip6 daddr ff00::/8 accept\n";
     }
+    // ping could carry data out past the proxy; Linux knows the user of a ping socket, so --user stops it too (ADR 0010).
+    classify += "icmp type echo-request reject\n";
+    classify += "icmpv6 type echo-request reject\n";
+    // A link-local peer is tied to its own interface and cannot be carried.
+    classify += "ip6 daddr fe80::/10 meta l4proto { tcp, udp } reject\n";
+    if tun.is_some() {
+        classify += &format!("meta l4proto {{ tcp, udp }} meta mark set {MARK} accept\n");
+    }
+    classify += "meta l4proto tcp reject with tcp reset\n";
+    classify += "meta l4proto udp reject\n";
+
+    let mut steer = String::from("type route hook output priority mangle; policy accept;\n");
+    steer += "oifname \"lo\" accept\n";
     if let (None, Some(proxy)) = (uid, proxy) {
         // With --all the carrier's own connection to the proxy is steered traffic too.
         let family = if proxy.is_ipv4() { "ip" } else { "ip6" };
-        chain += &format!("{family} daddr {} tcp dport {} accept\n", proxy.ip(), proxy.port());
+        steer += &format!("{family} daddr {} tcp dport {} accept\n", proxy.ip(), proxy.port());
     }
-    // ping could carry data out past the proxy; Linux knows the user of a ping socket, so --user stops it too (ADR 0010).
-    chain += &format!("{who}icmp type echo-request reject\n");
-    chain += &format!("{who}icmpv6 type echo-request reject\n");
-    // A link-local peer is tied to its own interface and cannot be carried.
-    chain += &format!("{who}ip6 daddr fe80::/10 meta l4proto {{ tcp, udp }} reject\n");
-    if tun.is_some() {
-        chain += &format!("{who}meta l4proto {{ tcp, udp }} meta mark set {MARK} accept\n");
+    steer += &uid.map(|uid| format!("meta skuid {uid} ")).unwrap_or_default();
+    steer += "jump classify\n";
+    let mut chains = format!("chain classify {{\n{classify}}}\nchain steer {{\n{steer}}}\n");
+    if uid.is_none() {
+        // With --all, traffic the host forwards (containers, VMs) is steered too (ADR 0015).
+        // The mark must be set here, before routing.
+        let mut forwarded = String::from("type filter hook prerouting priority mangle; policy accept;\n");
+        // Addressed to this host: ingress (ADR 0004). This runs before DNAT, so it covers published container ports too.
+        forwarded += "fib daddr type { local, broadcast, multicast } accept\n";
+        forwarded += "jump classify\n";
+        chains += &format!("chain forwarded {{\n{forwarded}}}\n");
     }
-    chain += &format!("{who}meta l4proto tcp reject with tcp reset\n");
-    chain += &format!("{who}meta l4proto udp reject\n");
-    format!("table {TABLE}\ndelete table {TABLE}\ntable {TABLE} {{\nchain steer {{\n{chain}}}\n}}\n")
+    format!("table {TABLE}\ndelete table {TABLE}\ntable {TABLE} {{\n{chains}}}\n")
 }
 
 fn nft(script: &str) -> Result<(), String> {
@@ -119,11 +133,16 @@ pub fn release() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn chain<'a>(r: &'a str, name: &str) -> &'a str {
+        let start = r.find(&format!("chain {name} {{")).unwrap_or_else(|| panic!("no {name}: {r}"));
+        &r[start..start + r[start..].find("\n}").unwrap()]
+    }
+
     #[test]
     fn not_joined_refuses_only_the_steered_user() {
         let r = rules(Some(1001), None, None);
-        assert!(r.contains("meta skuid 1001 meta l4proto tcp reject with tcp reset"));
-        assert!(r.contains("meta skuid 1001 meta l4proto udp reject"));
+        assert!(chain(&r, "steer").contains("meta skuid 1001 jump classify"));
+        assert!(chain(&r, "classify").contains("meta l4proto tcp reject with tcp reset"));
         assert!(!r.contains("meta mark set"), "nothing is routed before joining");
         assert!(r.starts_with("table inet kuroko\ndelete table inet kuroko\n"), "replaced in one transaction");
     }
@@ -131,17 +150,27 @@ mod tests {
     #[test]
     fn joined_marks_before_refusing_and_replies_go_first() {
         let r = rules(Some(1001), Some("tun0"), None);
-        let (reply, mark, refuse) = (r.find("ct direction reply accept"), r.find("meta mark set 0x209"), r.find("tcp reset"));
+        let c = chain(&r, "classify");
+        let (reply, mark, refuse) = (c.find("ct direction reply accept"), c.find("meta mark set 0x209"), c.find("tcp reset"));
         assert!(reply < mark && mark < refuse, "{r}");
-        assert!(r.contains("meta skuid 1001 icmp type echo-request reject"), "--user stops ping too");
+        assert!(c.find("icmp type echo-request reject") < mark, "--user stops ping too");
+        assert!(!r.contains("forwarded"), "--user leaves forwarded traffic alone");
     }
 
     #[test]
     fn all_lets_the_carrier_reach_the_proxy_and_steers_everyone() {
         let r = rules(None, Some("tun0"), Some("192.0.2.1:7000".parse().unwrap()));
-        assert!(r.contains("ip daddr 192.0.2.1 tcp dport 7000 accept"));
-        assert!(r.contains("udp sport 68 udp dport 67 accept"));
+        let steer = chain(&r, "steer");
+        assert!(steer.find("ip daddr 192.0.2.1 tcp dport 7000 accept") < steer.find("jump classify"));
+        assert!(chain(&r, "classify").contains("udp sport 68 udp dport 67 accept"));
         assert!(!r.contains("skuid"));
-        assert!(r.find("tcp dport 7000 accept") < r.find("meta mark set"));
+    }
+
+    #[test]
+    fn all_steers_forwarded_traffic_except_what_comes_in_to_this_host() {
+        let r = rules(None, Some("tun0"), None);
+        let f = chain(&r, "forwarded");
+        assert!(f.contains("hook prerouting"));
+        assert!(f.find("fib daddr type { local, broadcast, multicast } accept") < f.find("jump classify"), "{r}");
     }
 }

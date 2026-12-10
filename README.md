@@ -96,7 +96,7 @@ sudo kuroko-client uninstall
 
 - `kuroko-client` を `/usr/local/libexec/kuroko-client` に置き、macOS では launchd、Linux では systemd(`kuroko-client.service`)に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
 - macOS では、pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
-- Linux では、nftables の `inet kuroko` テーブルで選んだ通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、選んだ通信は proxy を通らずに外へ出ます。`kuroko-client` を再起動すると規則が戻ります。
+- Linux では、nftables の `inet kuroko` テーブルで選んだ通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。`--all` では、コンテナや VM のようにホストが転送する通信も流す([ADR 0015](docs/adr/0015-steer-forwarded-traffic-with-all.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、選んだ通信は proxy を通らずに外へ出ます。`kuroko-client` を再起動すると規則が戻ります。
 - 招待を、root だけが開けるソケット(`/var/run/kuroko-client.sock`)で常駐の `kuroko-client` に渡し、参加する。
 
 参加している間だけ、選んだ通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、選んだ通信は止まり、proxy を通らずに外へ出ることはありません。
@@ -110,6 +110,7 @@ sudo kuroko-client uninstall
 - macOS の `--all` では、参加している間、ホストのすべてのネットワークサービスの名前解決サーバーを `10.209.0.2`(TUN の先)に向けます。元の設定は `/var/db/kuroko-client.dns` に控え、`uninstall` で戻します。この設定は DHCP の更新やネットワークの切り替えでも保たれますが、`ipconfig set` のような低レベルの命令で設定し直すと外れます。
 - 入ってくる接続とその返事は、proxy を通さずそのまま通します。エージェントが待ち受けを開き、外からの接続への返事として情報を出すことは防げません。
 - `--user` では、名前解決は制御できません。macOS では OS の共通のサービスが、Ubuntu などでは systemd-resolved が、どのユーザーの名前解決も行うためです。拒否リストは接続の段階でだけ効き、名前を引くだけで情報を外へ出すことは防げません。名前解決まで制御するなら、エージェントを VM かコンテナに入れて `--all` を使ってください([ADR 0005](docs/adr/0005-user-mode-leaves-name-resolution-uncontrolled.md))。
+- Linux の `--user` では、rootful の docker のコンテナの通信は流れません。どのユーザーの通信か見分けられないためです。流し分けるユーザーを docker グループに入れないでください。docker を使えるユーザーは root と同じことができ、kuroko の設定も書き換えられます。
 - `--all` は、proxy と同じホストでは使えません。proxy 自身の通信が TUN に戻ってしまうためです。また、招待のアドレスは IP で書く必要があります。参加するまで名前解決もできないためです。
 
 ```sh
