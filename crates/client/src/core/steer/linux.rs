@@ -1,56 +1,69 @@
-//! Linux: nftables marks the host's traffic, and policy routing sends what is
-//! marked into the TUN (ADR 0012). Until the carrier has joined, that traffic is
-//! refused instead, so nothing leaks while it is down.
+//! Linux: policy routing sends every packet without our mark into the TUN, and
+//! nftables marks only what must not go there: the carrier's own connection,
+//! replies, and traffic that stays on the local network (ADR 0017). Until the
+//! carrier has joined, the rest is refused, and a kill switch refuses whatever
+//! leaves elsewhere, so nothing leaks if the routing rule is removed.
 
-use super::ADDRESS6;
+use super::{ADDRESS6, PEER};
 use crate::core::os::run;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::time::Duration;
 
 const TABLE: &str = "inet kuroko";
-/// The mark on steered packets, and the routing table that sends them into the TUN.
-const MARK: &str = "0x209";
+/// The mark on packets that bypass the TUN, and the routing table that sends the rest into it.
+pub const MARK: u32 = 0x209;
 const ROUTES: &str = "209";
 
 /// The nftables table for one state of the carrier, replacing the previous one in
 /// one transaction.
-pub fn rules(tun: Option<&str>, proxy: Option<SocketAddr>) -> String {
-    // What is steered, from either way in: marked for the TUN once joined, refused until then.
+pub fn rules(tun: Option<&str>) -> String {
+    let bypass = format!("meta mark set {MARK:#x} accept");
+    // From either way in: what bypasses the TUN is marked; the rest is left for the TUN once joined, refused until then.
     let mut classify = String::new();
-    // Replies to connections that came in are left alone: ingress is not steered (ADR 0004).
-    classify += "ct direction reply accept\n";
+    // Replies to connections that came in go back the way they came: ingress is not steered (ADR 0004).
+    classify += &format!("ct direction reply {bypass}\n");
     // Traffic that never leaves the local network, and that the proxy cannot carry.
-    classify += "udp sport 68 udp dport 67 accept\n";
-    classify += "ip daddr { 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 } accept\n";
-    classify += "ip6 daddr ff00::/8 accept\n";
+    classify += &format!("udp sport 68 udp dport 67 {bypass}\n");
+    classify += &format!("ip daddr {{ 224.0.0.0/4, 255.255.255.255, 169.254.0.0/16 }} {bypass}\n");
+    classify += &format!("ip6 daddr ff00::/8 {bypass}\n");
     // ping could carry data out past the proxy (ADR 0010).
     classify += "icmp type echo-request reject\n";
     classify += "icmpv6 type echo-request reject\n";
     // A link-local peer is tied to its own interface and cannot be carried.
     classify += "ip6 daddr fe80::/10 meta l4proto { tcp, udp } reject\n";
-    if tun.is_some() {
-        classify += &format!("meta l4proto {{ tcp, udp }} meta mark set {MARK} accept\n");
+    // The proxy carries only TCP and UDP; the rest (neighbour discovery, ICMP errors) stays local.
+    classify += &format!("meta l4proto != {{ tcp, udp }} {bypass}\n");
+    if tun.is_none() {
+        classify += "meta l4proto tcp reject with tcp reset\n";
+        classify += "meta l4proto udp reject\n";
     }
-    classify += "meta l4proto tcp reject with tcp reset\n";
-    classify += "meta l4proto udp reject\n";
 
     let mut steer = String::from("type route hook output priority mangle; policy accept;\n");
     steer += "oifname \"lo\" accept\n";
-    if let Some(proxy) = proxy {
-        // The carrier's own connection to the proxy is the host's traffic too.
-        let family = if proxy.is_ipv4() { "ip" } else { "ip6" };
-        steer += &format!("{family} daddr {} tcp dport {} accept\n", proxy.ip(), proxy.port());
-    }
+    // The carrier's own connection to the proxy, marked on its socket (`core::join`) so
+    // that its source address is chosen by the normal routes too.
+    steer += &format!("meta mark {MARK:#x} accept\n");
     steer += "jump classify\n";
     // Traffic the host forwards (containers, VMs) is steered too (ADR 0015).
-    // The mark must be set here, before routing.
     let mut forwarded = String::from("type filter hook prerouting priority mangle; policy accept;\n");
-    // Addressed to this host: ingress (ADR 0004). This runs before DNAT, so it covers published container ports too.
-    forwarded += "fib daddr type { local, broadcast, multicast } accept\n";
+    // Addressed to this host: ingress (ADR 0004). This runs before DNAT, so the mark
+    // also keeps connections to published container ports out of the TUN.
+    forwarded += &format!("fib daddr type {{ local, broadcast, multicast }} {bypass}\n");
     forwarded += "jump classify\n";
-    let chains = format!("chain classify {{\n{classify}}}\nchain steer {{\n{steer}}}\nchain forwarded {{\n{forwarded}}}\n");
+    // The kill switch: if the routing rule is gone, unmarked traffic would leave by the normal routes.
+    let mut leaving = String::from("type filter hook postrouting priority filter; policy accept;\n");
+    leaving += "oifname \"lo\" accept\n";
+    if let Some(tun) = tun {
+        leaving += &format!("oifname \"{tun}\" accept\n");
+    }
+    leaving += &format!("meta mark {MARK:#x} accept\n");
+    leaving += "drop\n";
+    let chains = format!(
+        "chain classify {{\n{classify}}}\nchain steer {{\n{steer}}}\nchain forwarded {{\n{forwarded}}}\nchain leaving {{\n{leaving}}}\n"
+    );
     format!("table {TABLE}\ndelete table {TABLE}\ntable {TABLE} {{\n{chains}}}\n")
 }
 
@@ -73,25 +86,50 @@ pub struct Steering {
     lock: Mutex<()>,
 }
 
+/// Sends what is not marked into the TUN's table.
+fn add_rule(family: &str) -> Result<String, String> {
+    run("/usr/sbin/ip", &[family, "rule", "add", "not", "fwmark", &format!("{MARK:#x}"), "lookup", ROUTES, "priority", ROUTES])
+}
+
+/// Removes our rule, and the one earlier versions added the other way round.
+fn remove_rules(family: &str) {
+    let _ = run("/usr/sbin/ip", &[family, "rule", "del", "not", "fwmark", &format!("{MARK:#x}"), "lookup", ROUTES]);
+    let _ = run("/usr/sbin/ip", &[family, "rule", "del", "fwmark", &format!("{MARK:#x}"), "lookup", ROUTES]);
+}
+
 impl Steering {
-    /// Blocks the host's traffic, and routes marked packets into the TUN once it exists.
+    /// Blocks the host's traffic, and routes unmarked packets into the TUN once it exists.
     pub fn start() -> Result<Steering, String> {
         let steering = Steering { lock: Mutex::new(()) };
         steering.set(None, None)?;
         for family in ["-4", "-6"] {
-            let _ = run("/usr/sbin/ip", &[family, "rule", "del", "fwmark", MARK, "lookup", ROUTES]);
-            run("/usr/sbin/ip", &[family, "rule", "add", "fwmark", MARK, "lookup", ROUTES, "priority", ROUTES])?;
+            remove_rules(family);
+            add_rule(family)?;
         }
+        // systemd-networkd removes routing rules it did not make when it starts (issue #7).
+        // The kill switch stops traffic meanwhile; this puts the rule back.
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                for family in ["-4", "-6"] {
+                    let rules = run("/usr/sbin/ip", &[family, "rule", "show", "priority", ROUTES]).unwrap_or_default();
+                    if !rules.contains(&format!("lookup {ROUTES}")) && add_rule(family).is_ok() {
+                        eprintln!("kuroko-client: put back the routing rule ({family}) something removed");
+                    }
+                }
+            }
+        });
         Ok(steering)
     }
 
-    pub fn set(&self, tun: Option<&str>, proxy: Option<SocketAddr>) -> Result<(), String> {
+    /// `proxy` is for macOS, which tells the carrier's connection by its address.
+    pub fn set(&self, tun: Option<&str>, _proxy: Option<SocketAddr>) -> Result<(), String> {
         let _held = self.lock.lock().unwrap();
-        nft(&rules(tun, proxy))
+        nft(&rules(tun))
     }
 }
 
-/// Gives the TUN its IPv6 address, and makes it the way out for marked packets.
+/// Gives the TUN its IPv6 address, and makes it the way out for unmarked packets.
 pub fn tun_ready(name: &str) -> Result<(), String> {
     run("/usr/sbin/ip", &["-6", "addr", "replace", &format!("{ADDRESS6}/64"), "dev", name])?;
     for family in ["-4", "-6"] {
@@ -99,10 +137,23 @@ pub fn tun_ready(name: &str) -> Result<(), String> {
     }
     // Replies come back through the TUN from addresses routed elsewhere; strict
     // reverse-path filtering would drop them.
-    run("/usr/sbin/sysctl", &["-qw", &format!("net.ipv4.conf.{name}.rp_filter=0")]).map(|_| ())
+    run("/usr/sbin/sysctl", &["-qw", &format!("net.ipv4.conf.{name}.rp_filter=0")])?;
+    point_resolved_at_proxy(name)
 }
 
-/// At setup. Name lookups go out from a shared system service, steered with everything else.
+/// systemd-resolved sends each query out through the link of its server, so with the
+/// servers on the physical link the kill switch would stop them: send every query to
+/// the proxy through the TUN instead, as macOS does. The setting goes with the TUN.
+fn point_resolved_at_proxy(tun: &str) -> Result<(), String> {
+    if !std::path::Path::new("/run/systemd/resolve").exists() {
+        return Ok(()); // without resolved, lookups go out unbound and follow the routes
+    }
+    run("/usr/bin/resolvectl", &["dns", tun, PEER])?;
+    run("/usr/bin/resolvectl", &["domain", tun, "~."])?;
+    run("/usr/bin/resolvectl", &["default-route", tun, "yes"]).map(|_| ())
+}
+
+/// At setup. Name lookups are pointed at the proxy when the TUN comes up (`tun_ready`).
 pub fn prepare() -> Result<(), String> {
     Ok(())
 }
@@ -111,7 +162,7 @@ pub fn prepare() -> Result<(), String> {
 pub fn release() -> Result<(), String> {
     let _ = nft(&format!("table {TABLE}\ndelete table {TABLE}\n"));
     for family in ["-4", "-6"] {
-        let _ = run("/usr/sbin/ip", &[family, "rule", "del", "fwmark", MARK, "lookup", ROUTES]);
+        remove_rules(family);
         let _ = run("/usr/sbin/ip", &[family, "route", "flush", "table", ROUTES]);
     }
     Ok(())
@@ -128,34 +179,42 @@ mod tests {
 
     #[test]
     fn not_joined_refuses_everything_leaving() {
-        let r = rules(None, None);
+        let r = rules(None);
         assert!(chain(&r, "classify").contains("meta l4proto tcp reject with tcp reset"));
-        assert!(!r.contains("meta mark set"), "nothing is routed before joining");
+        assert!(!chain(&r, "leaving").contains("oifname \"tun"), "no TUN to leave by");
         assert!(r.starts_with("table inet kuroko\ndelete table inet kuroko\n"), "replaced in one transaction");
     }
 
     #[test]
-    fn joined_marks_before_refusing_and_replies_go_first() {
-        let r = rules(Some("tun0"), None);
+    fn joined_leaves_tcp_and_udp_unmarked_for_the_tun() {
+        let r = rules(Some("tun0"));
         let c = chain(&r, "classify");
-        let (reply, mark, refuse) = (c.find("ct direction reply accept"), c.find("meta mark set 0x209"), c.find("tcp reset"));
-        assert!(reply < mark && mark < refuse, "{r}");
-        assert!(c.find("udp sport 68 udp dport 67 accept") < mark, "DHCP is not steered");
-        assert!(c.find("icmp type echo-request reject") < mark, "ping is stopped");
+        assert!(!c.contains("reject with tcp reset"), "{r}");
+        assert!(c.find("ct direction reply meta mark set 0x209 accept") < c.find("icmp type echo-request reject"), "replies go first");
+        assert!(c.contains("udp sport 68 udp dport 67 meta mark set 0x209 accept"), "DHCP stays local");
+        assert!(c.find("icmp type echo-request reject") < c.find("meta l4proto != { tcp, udp }"), "ping is stopped before other protocols bypass");
     }
 
     #[test]
-    fn the_carrier_reaches_the_proxy() {
-        let r = rules(Some("tun0"), Some("192.0.2.1:7000".parse().unwrap()));
-        let steer = chain(&r, "steer");
-        assert!(steer.find("ip daddr 192.0.2.1 tcp dport 7000 accept") < steer.find("jump classify"));
+    fn the_carrier_reaches_the_proxy_before_anything_is_refused() {
+        let steer = chain(&rules(None), "steer").to_string();
+        assert!(steer.find("meta mark 0x209 accept") < steer.find("jump classify"), "{steer}");
     }
 
     #[test]
-    fn forwarded_traffic_is_steered_except_what_comes_in_to_this_host() {
-        let r = rules(Some("tun0"), None);
+    fn connections_coming_in_bypass_and_forwarded_traffic_is_classified() {
+        let r = rules(Some("tun0"));
         let f = chain(&r, "forwarded");
         assert!(f.contains("hook prerouting"));
-        assert!(f.find("fib daddr type { local, broadcast, multicast } accept") < f.find("jump classify"), "{r}");
+        assert!(f.find("fib daddr type { local, broadcast, multicast } meta mark set 0x209 accept") < f.find("jump classify"), "{r}");
+    }
+
+    #[test]
+    fn the_kill_switch_lets_out_only_the_tun_loopback_and_marked() {
+        let r = rules(Some("tun0"));
+        let k = chain(&r, "leaving");
+        assert!(k.contains("hook postrouting"));
+        assert!(k.contains("oifname \"tun0\" accept") && k.contains("meta mark 0x209 accept"));
+        assert!(k.ends_with("drop"), "{k}");
     }
 }

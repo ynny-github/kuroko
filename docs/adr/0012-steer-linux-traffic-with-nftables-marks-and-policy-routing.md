@@ -1,5 +1,7 @@
 # Linux では、nftables の印とポリシールーティングで流す
 
+> 印の向き(流す通信に印を付ける)は [ADR 0017](0017-route-everything-but-the-carrier-into-the-tun.md) で逆にした。今は印のない通信を TUN に向ける。
+
 Linux の client では、ADR 0002 の pf の代わりに nftables とポリシールーティングで、選んだ通信を TUN に向ける。`kuroko-client` は `inet kuroko` という自分専用のテーブルを持ち、`route` 型の出口のチェーンで、`--user` なら `meta skuid <uid>` に当てはまる TCP と UDP に印(`0x209`)を付ける。`ip rule` が印の付いたパケットを経路表 209 に回し、経路表 209 は既定の経路を TUN にする。`route` 型のチェーンで印を変えると、カーネルが経路を引き直すので、接続を始めたその場で TUN に入る。規則を変えるときは、テーブルを消して作り直す内容を 1 回の `nft -f` で読み込み、途中の状態を作らない。常駐の `kuroko-client` は systemd のシステムのサービスとして `network-pre.target` より前に起動する。Ubuntu 24.04 の VM で、`--user` の HTTPS が proxy を通って secret が挿入され、拒否した宛先、参加前の通信、ping が止まり、ほかのユーザーの通信は影響を受けず、`uninstall` で何も残らないことを確かめた。
 
 ## Considered Options

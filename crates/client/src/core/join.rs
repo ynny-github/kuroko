@@ -6,7 +6,7 @@ use kuroko_shared::join::{CA_LIMIT, ENV_LIMIT, HELLO_LIMIT, Hello, Reply, read_f
 use std::fmt;
 use std::io;
 use std::sync::Arc;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -47,7 +47,15 @@ pub struct Joined {
 /// Connects to the proxy whose key has `proxy_id`.
 pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> Result<(TlsStream<TcpStream>, Joined), JoinError> {
     let config = tls::client_config(me, proxy_id).map_err(io::Error::other)?;
-    let tcp = TcpStream::connect(address).await?;
+    let addr = tokio::net::lookup_host(address).await?.next().ok_or_else(|| io::Error::other(format!("{address}: no address")))?;
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+    // Marked, so it goes out by the normal routes rather than into the TUN (ADR 0017).
+    // Loopback never reaches the TUN, and marking needs root, which tests do not have.
+    #[cfg(target_os = "linux")]
+    if !addr.ip().is_loopback() {
+        socket2::SockRef::from(&socket).set_mark(crate::core::steer::linux::MARK)?;
+    }
+    let tcp = socket.connect(addr).await?;
     let mut stream = TlsConnector::from(Arc::new(config)).connect(tls::server_name(), tcp).await?;
     write_frame(&mut stream, hello.encode().as_bytes()).await?;
     let reply = String::from_utf8_lossy(&read_frame(&mut stream, HELLO_LIMIT).await?).into_owned();

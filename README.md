@@ -95,7 +95,8 @@ sudo kuroko-client uninstall
 
 - `kuroko-client` を `/usr/local/libexec/kuroko-client` に置き、macOS では launchd、Linux では systemd(`kuroko-client.service`)に登録する。起動時に自動で立ち上がり、TUN を作って招待を待つ。
 - macOS では、pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
-- Linux では、nftables の `inet kuroko` テーブルでホストの通信に印を付け、印の付いた通信を経路表 209 で TUN に向ける([ADR 0012](docs/adr/0012-steer-linux-traffic-with-nftables-marks-and-policy-routing.md))。コンテナや VM のようにホストが転送する通信も流す([ADR 0015](docs/adr/0015-steer-forwarded-traffic-with-all.md))。ほかのテーブルは触らない。`nft flush ruleset` のようにすべての規則を消すと、ホストの通信は proxy を通らずに外へ出ます。`kuroko-client` を再起動すると規則が戻ります。
+- Linux では、印のない通信をすべて経路表 209 で TUN に向け、carrier の proxy への接続、外から入った接続への返事、ローカルのネットワークの通信にだけ nftables の `inet kuroko` テーブルで印を付けて、TUN を通さない。コンテナや VM のようにホストが転送する通信も同じく TUN に入る。TUN 以外から出ようとする印のない通信は止める(キルスイッチ)。systemd-resolved があれば、問い合わせを TUN の先(`10.209.0.2`)に向ける。ほかのテーブルは触らない([ADR 0017](docs/adr/0017-route-everything-but-the-carrier-into-the-tun.md))。
+- systemd-networkd の再起動などで経路の規則(`ip rule`)が消えても、通信は外へ出ずに止まり、`kuroko-client` が 5 秒以内に規則を戻します。`nft flush ruleset` のように nftables の規則を消しても外へは出ませんが、外から入った接続(ssh など)に返事ができなくなり、遠隔からは入れなくなります。`kuroko-client` を再起動するか、ホストを再起動すると規則が戻ります。
 - 招待を、root だけが開けるソケット(`/var/run/kuroko-client.sock`)で常駐の `kuroko-client` に渡し、参加する。
 
 参加している間だけ、ホストの通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、ホストの通信は止まり、proxy を通らずに外へ出ることはありません。

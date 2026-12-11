@@ -1207,6 +1207,7 @@ dependencies = [
  "kuroko-shared",
  "rustls",
  "serde",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-util",
