@@ -5,7 +5,7 @@ use crate::core::insert::Rule;
 use crate::core::router::{Client, Plugins};
 use crate::core::serve::Setup;
 use crate::core::state::State;
-use crate::features::{apps, http, join, network, service, ssh};
+use crate::features::{apps, http, join, network, service, ssh, upstream};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -31,6 +31,9 @@ pub struct Config {
     pub http: Vec<http::RuleConfig>,
     #[serde(default)]
     pub ssh_agent: Vec<ssh::KeyConfig>,
+    /// Hosts reached through an upstream SOCKS5 proxy instead of directly.
+    #[serde(default)]
+    pub upstream: Vec<upstream::Config>,
     #[serde(rename = "claude-code")]
     pub claude_code: Option<apps::claude_code::Config>,
     pub github: Option<apps::github::Config>,
@@ -95,6 +98,9 @@ pub fn rules(config: &Config, ca: Option<Arc<http::Ca>>) -> io::Result<Rules> {
     let mut plugins = Plugins::default();
     plugins.endpoints.push(Arc::new(ssh::Agent::new(&config.ssh_agent).map_err(io::Error::other)?));
     plugins.endpoints.push(Arc::new(ssh::Connect));
+    if !config.upstream.is_empty() {
+        plugins.upstream = Some(Arc::new(upstream::Upstreams::new(&config.upstream).map_err(io::Error::other)?));
+    }
     if !inserted.is_empty() {
         let ca = ca.ok_or_else(|| io::Error::other("http rules need the proxy's CA"))?;
         let upstream = http::upstream_config().map_err(io::Error::other)?;
@@ -148,6 +154,9 @@ mod tests {
         assert!("[log]\nsize = 1".parse::<Config>().is_err());
         assert_eq!("[claude-code]".parse::<Config>().unwrap().claude_code, Some(Default::default()));
         assert!("[claude-code]\nauth = \"x\"".parse::<Config>().is_err());
+        let c: Config = "[[upstream]]\nhosts = [\"*.internal.example\"]\nsocks5 = \"127.0.0.1:1080\"".parse().unwrap();
+        assert_eq!(c.upstream[0].socks5, "127.0.0.1:1080".parse().unwrap());
+        assert!("[[upstream]]\nhosts = [\"a.example\"]\nsocks5 = \"jump.example:1080\"".parse::<Config>().is_err(), "an IP and port");
     }
 
     #[test]

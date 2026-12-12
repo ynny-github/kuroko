@@ -117,6 +117,52 @@ mod tests {
         }
     }
 
+    /// ssh-connect to a name an upstream covers goes through the upstream, by name.
+    #[tokio::test]
+    async fn ssh_connect_goes_through_an_upstream() {
+        use crate::core::router::FixedUpstream;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Arc::new(FixedUpstream(server.local_addr().unwrap(), Default::default()));
+        tokio::spawn(async move {
+            let (mut conn, _) = server.accept().await.unwrap();
+            conn.write_all(b"SSH-2.0").await.unwrap();
+        });
+        let plugins = Plugins { upstream: Some(upstream.clone()), ..Default::default() };
+        let client = Client::new("c".into(), Box::new(ByName), Arc::new(plugins));
+        let (mut ssh_side, proxy_side) = tokio::io::duplex(1024);
+        tokio::spawn(Connect.serve(Box::new(proxy_side), "10.0.0.1:1".parse().unwrap(), client));
+        write_frame(&mut ssh_side, ssh::request("git.internal.example", 22).as_bytes()).await.unwrap();
+        assert_eq!(read_frame(&mut ssh_side, HELLO_LIMIT).await.unwrap(), b"ok");
+        let mut banner = [0u8; 7];
+        ssh_side.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0");
+        assert_eq!(*upstream.1.lock().unwrap(), ["git.internal.example:22"]);
+    }
+
+    /// Rules that allow every name, as a name.
+    struct ByName;
+
+    impl Destinations for ByName {
+        fn target(&self, _: SocketAddr) -> Result<Target, String> {
+            Err("no".into())
+        }
+        fn named(&self, host: &str, port: u16) -> Result<Target, String> {
+            Ok(Target::Host(host.to_string(), port))
+        }
+        fn resolved(&self, _: SocketAddr) -> bool {
+            true
+        }
+        fn reads_names(&self, _: SocketAddr) -> bool {
+            false
+        }
+        fn name_in(&self, _: &[u8]) -> Result<Option<String>, &'static str> {
+            Err("no")
+        }
+        fn answer_dns(&self, _: &[u8]) -> Option<DnsAnswer> {
+            None
+        }
+    }
+
     /// An allowed name is reached and the bytes pass untouched; a refused one is answered with why.
     #[tokio::test]
     async fn named_connections_reach_allowed_names_only() {

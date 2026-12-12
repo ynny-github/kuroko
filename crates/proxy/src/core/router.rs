@@ -83,11 +83,22 @@ pub struct Conn {
     pub port: u16,
 }
 
+/// A connection being opened through an upstream.
+pub type Connecting = Pin<Box<dyn Future<Output = io::Result<tokio::net::TcpStream>> + Send>>;
+
+/// Reaches some hosts through another proxy instead of directly.
+pub trait Upstream: Send + Sync {
+    fn covers(&self, host: &str) -> bool;
+    /// For a host it covers: the upstream's address, for the log, and the connection through it.
+    fn route(&self, host: &str, port: u16) -> Option<(String, Connecting)>;
+}
+
 /// What every client shares.
 #[derive(Default)]
 pub struct Plugins {
     pub endpoints: Vec<Arc<dyn Endpoint>>,
     pub interceptors: Vec<Arc<dyn Interceptor>>,
+    pub upstream: Option<Arc<dyn Upstream>>,
 }
 
 /// One joined client: its name, its rules and the plugins.
@@ -107,7 +118,12 @@ impl Client {
     }
 
     pub fn log(&self, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) {
-        eprintln!("{}", log_line(&self.name, proto, src, dst, host, action, reason));
+        eprintln!("{}", self.entry(proto, src, dst, host, action, reason));
+    }
+
+    /// A log line still open for more fields, such as the upstream it went through.
+    pub fn entry(&self, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) -> serde_json::Value {
+        entry(&self.name, proto, src, dst, host, action, reason)
     }
 
     /// The rules' decision on a host the traffic names.
@@ -136,22 +152,36 @@ impl Client {
         }
     }
 
+    /// Opens a connection to the target: through the upstream that covers its name, or
+    /// directly to the addresses it resolves to. Also returns the upstream, for the log.
+    pub async fn connect(&self, target: &Target) -> io::Result<(tokio::net::TcpStream, Option<String>)> {
+        if let (Target::Host(name, port), Some(upstream)) = (target, &self.plugins.upstream)
+            && let Some((via, connecting)) = upstream.route(name, *port)
+        {
+            // The upstream resolves the name, so the internal-address check does not apply:
+            // whoever listed the name trusts where it leads (ADR 0018).
+            return Ok((connecting.await?, Some(via)));
+        }
+        let addrs = self.resolve(target).await?;
+        // Tries each address in turn until one connects.
+        Ok((tokio::net::TcpStream::connect(&addrs[..]).await?, None))
+    }
+
     /// Connects to the target and passes the bytes both ways, untouched.
     pub async fn relay(self: Arc<Self>, mut stream: Stream, src: SocketAddr, dst: String, target: Target) {
         let host = host_of(&target);
-        let connect = async {
-            let addrs = self.resolve(&target).await?;
-            // Tries each address in turn until one connects.
-            tokio::net::TcpStream::connect(&addrs[..]).await
-        };
         // Without a limit, an unreachable host holds the client open and never shows up in the log.
-        let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
+        let upstream = match tokio::time::timeout(CONNECT_TIMEOUT, self.connect(&target)).await {
             Ok(result) => result,
             Err(_) => Err(io::Error::other("upstream connect timed out")),
         };
         match upstream {
-            Ok(mut upstream) => {
-                self.log("tcp", src, &dst, host, "allow", "");
+            Ok((mut upstream, via)) => {
+                let mut entry = self.entry("tcp", src, &dst, host, "allow", "");
+                if let Some(via) = via {
+                    entry["via"] = via.into();
+                }
+                eprintln!("{entry}");
                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
             }
             Err(e) => self.log("tcp", src, &dst, host, "error", &e.to_string()),
@@ -171,6 +201,10 @@ impl Client {
 }
 
 pub fn log_line(client: &str, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) -> String {
+    entry(client, proto, src, dst, host, action, reason).to_string()
+}
+
+fn entry(client: &str, proto: &str, src: SocketAddr, dst: impl Display, host: Option<&str>, action: &str, reason: &str) -> serde_json::Value {
     let mut line = json!({
         "client": client, "proto": proto, "src": src.to_string(), "dst": dst.to_string(), "action": action,
     });
@@ -180,7 +214,23 @@ pub fn log_line(client: &str, proto: &str, src: SocketAddr, dst: impl Display, h
     if !reason.is_empty() {
         line["reason"] = reason.into();
     }
-    line.to_string()
+    line
+}
+
+/// For tests: an upstream that takes every host to one address, noting what it was asked for.
+#[cfg(test)]
+pub struct FixedUpstream(pub SocketAddr, pub std::sync::Mutex<Vec<String>>);
+
+#[cfg(test)]
+impl Upstream for FixedUpstream {
+    fn covers(&self, _: &str) -> bool {
+        true
+    }
+    fn route(&self, host: &str, port: u16) -> Option<(String, Connecting)> {
+        self.1.lock().unwrap().push(format!("{host}:{port}"));
+        let addr = self.0;
+        Some(("upstream".into(), Box::pin(async move { tokio::net::TcpStream::connect(addr).await })))
+    }
 }
 
 fn host_of(target: &Target) -> Option<&str> {
@@ -333,6 +383,12 @@ async fn udp_flow(
 ) {
     let host = host_of(&target);
     let upstream = async {
+        if let (Some(name), Some(upstream)) = (host, &client.plugins.upstream)
+            && upstream.covers(name)
+        {
+            // An upstream carries TCP only (ADR 0018); going direct would bypass it.
+            return Err(io::Error::other("UDP is not carried to a host behind an upstream"));
+        }
         // shortcut: UDP uses the first address only, try the others if a client meets a dead one
         let addr = client.resolve(&target).await?[0];
         let any: IpAddr = if addr.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
@@ -406,6 +462,56 @@ mod tests {
     async fn literal_target_resolves_without_dns() {
         let target = Target::Ip(Ipv4Addr::new(192, 168, 1, 10).into(), 5432);
         assert_eq!(open_client().resolve(&target).await.unwrap(), vec![sock("192.168.1.10:5432")]);
+    }
+
+    #[tokio::test]
+    async fn names_an_upstream_covers_go_through_it_and_addresses_do_not() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = Arc::new(FixedUpstream(listener.local_addr().unwrap(), Default::default()));
+        let plugins = Plugins { upstream: Some(upstream.clone()), ..Default::default() };
+        let client = Client::new("t".into(), Box::new(Open), Arc::new(plugins));
+        let (_, via) = client.connect(&Target::Host("db.internal.example".into(), 5432)).await.unwrap();
+        assert_eq!(via.as_deref(), Some("upstream"));
+        assert_eq!(*upstream.1.lock().unwrap(), ["db.internal.example:5432"], "the name, unresolved");
+        let (_, via) = client.connect(&Target::Ip(Ipv4Addr::LOCALHOST.into(), listener.local_addr().unwrap().port())).await.unwrap();
+        assert_eq!(via, None, "a literal address is never routed by name");
+    }
+
+    /// Like Open, but loopback addresses are usable too.
+    struct Trusting;
+
+    impl Destinations for Trusting {
+        fn target(&self, dst: SocketAddr) -> Result<Target, String> {
+            Open.target(dst)
+        }
+        fn named(&self, host: &str, port: u16) -> Result<Target, String> {
+            Open.named(host, port)
+        }
+        fn resolved(&self, _: SocketAddr) -> bool {
+            true
+        }
+        fn reads_names(&self, dst: SocketAddr) -> bool {
+            Open.reads_names(dst)
+        }
+        fn name_in(&self, first: &[u8]) -> Result<Option<String>, &'static str> {
+            Open.name_in(first)
+        }
+        fn answer_dns(&self, query: &[u8]) -> Option<DnsAnswer> {
+            Open.answer_dns(query)
+        }
+    }
+
+    /// Going direct would bypass the upstream, so the flow gives up at once instead of
+    /// opening a socket and waiting for packets.
+    #[tokio::test]
+    async fn udp_to_a_host_behind_an_upstream_is_refused() {
+        let upstream = Arc::new(FixedUpstream(sock("127.0.0.1:9"), Default::default()));
+        let plugins = Plugins { upstream: Some(upstream), ..Default::default() };
+        let client = Client::new("t".into(), Box::new(Trusting), Arc::new(plugins));
+        let (_to_flow, from_client) = mpsc::channel(1);
+        let (to_client, _) = mpsc::channel(1);
+        let flow = udp_flow(Target::Host("localhost".into(), 123), sock("10.0.0.2:5000"), sock("198.18.0.1:123"), from_client, to_client, client);
+        tokio::time::timeout(Duration::from_secs(2), flow).await.expect("refused without waiting");
     }
 
     #[tokio::test]

@@ -192,18 +192,18 @@ impl Interceptor for Inserter {
     }
 }
 
-/// HTTPS to the real host, verified against the proxy host's trust store.
+/// HTTPS to the real host, verified against the proxy host's trust store. Also
+/// returns the upstream proxy it went through, if any.
 async fn upstream_tls(
     client: &Client,
     upstream: Arc<ClientConfig>,
     name: &str,
     port: u16,
-) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
+) -> io::Result<(tokio_rustls::client::TlsStream<tokio::net::TcpStream>, Option<String>)> {
     let connect = async {
-        let addrs = client.resolve(&crate::core::router::Target::Host(name.to_string(), port)).await?;
-        let tcp = tokio::net::TcpStream::connect(&addrs[..]).await?;
+        let (tcp, via) = client.connect(&Target::Host(name.to_string(), port)).await?;
         let server = server_name(name).map_err(io::Error::other)?;
-        tokio_rustls::TlsConnector::from(upstream).connect(server, tcp).await
+        Ok((tokio_rustls::TlsConnector::from(upstream).connect(server, tcp).await?, via))
     };
     tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(io::Error::other("connect timed out")))
 }
@@ -257,11 +257,19 @@ async fn intercept(
     let proto = if tls { "https" } else { "http" };
 
     let header = (rule.header.clone(), rule.value.clone());
-    let (logger, host, log_dst) = (client.clone(), name.clone(), dst.clone());
-    let report: Report = Box::new(move |action, reason| logger.log(proto, src, &log_dst, Some(&host), action, reason));
+    let report = |via: Option<String>| -> Report {
+        let (logger, host, log_dst) = (client.clone(), name.clone(), dst.clone());
+        Box::new(move |action, reason| {
+            let mut entry = logger.entry(proto, src, &log_dst, Some(&host), action, reason);
+            if let Some(via) = &via {
+                entry["via"] = via.as_str().into();
+            }
+            eprintln!("{entry}");
+        })
+    };
     if !tls {
         return match upstream_tls(&client, upstream, &name, port).await {
-            Ok(up) => relay(stream, up, &name, port, header, report).await,
+            Ok((up, via)) => relay(stream, up, &name, port, header, report(via)).await,
             Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
         };
     }
@@ -280,7 +288,7 @@ async fn intercept(
         _ => return client.log(proto, src, &dst, Some(&name), "deny", "TLS handshake with the client failed"),
     };
     match upstream_tls(&client, upstream, &name, port).await {
-        Ok(up) => relay(opened, up, &name, port, header, report).await,
+        Ok((up, via)) => relay(opened, up, &name, port, header, report(via)).await,
         Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
     }
 }
@@ -522,8 +530,17 @@ mod tests {
 
         let mut trusting = (*client_trusting(&ca.pem)).clone();
         trusting.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        let inserted = fetch(&inserter, client, Arc::new(trusting), port).await.expect("inserted");
+        let trusting = Arc::new(trusting);
+        let inserted = fetch(&inserter, client, trusting.clone(), port).await.expect("inserted");
         assert!(inserted.contains("auth=[Bearer real]"), "{inserted}");
+
+        // Through an upstream, by name: port 1 would fail if the proxy connected directly.
+        let upstream = Arc::new(crate::core::router::FixedUpstream(([127, 0, 0, 1], port).into(), Default::default()));
+        let plugins = crate::core::router::Plugins { upstream: Some(upstream.clone()), ..Default::default() };
+        let via = Client::new("c".into(), Box::new(Open), Arc::new(plugins));
+        let inserted = fetch(&inserter, via, trusting, 1).await.expect("inserted through the upstream");
+        assert!(inserted.contains("auth=[Bearer real]"), "{inserted}");
+        assert_eq!(*upstream.1.lock().unwrap(), ["localhost:1"]);
     }
 
     #[test]

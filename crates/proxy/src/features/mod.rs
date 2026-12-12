@@ -6,3 +6,4 @@ pub mod join;
 pub mod network;
 pub mod service;
 pub mod ssh;
+pub mod upstream;
