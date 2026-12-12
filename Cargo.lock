@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "kuroko"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "futures",
@@ -1201,7 +1201,7 @@ dependencies = [
 
 [[package]]
 name = "kuroko-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures",
  "kuroko-shared",
@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "kuroko-integration-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kuroko",
  "kuroko-client",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "kuroko-shared"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "data-encoding",
  "rcgen",
