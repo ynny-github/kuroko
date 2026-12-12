@@ -35,8 +35,13 @@ pub struct Ca {
     issuer: Issuer<'static, KeyPair>,
     leaf_key: KeyPair,
     pub pem: String,
-    configs: Mutex<HashMap<String, Arc<ServerConfig>>>,
+    /// Each host's configuration, with when it was made.
+    configs: Mutex<HashMap<String, (OffsetDateTime, Arc<ServerConfig>)>>,
 }
+
+/// How long a host's certificate is used before a new one is made: well inside its
+/// 30 days, so a proxy left running never presents an expired one (issue #4).
+const REMADE_AFTER: Duration = Duration::days(1);
 
 impl Ca {
     /// A new CA, as (certificate PEM, key PEM).
@@ -65,15 +70,20 @@ impl Ca {
         Ok(Ca { issuer, leaf_key, pem: cert_pem.to_string(), configs: Mutex::default() })
     }
 
-    /// A TLS server configuration presenting a certificate for `host`, made once per host.
+    /// A TLS server configuration presenting a certificate for `host`, made again each day.
     pub fn server_config(&self, host: &str) -> Result<Arc<ServerConfig>, String> {
-        if let Some(config) = self.configs.lock().unwrap().get(host) {
+        self.server_config_at(host, OffsetDateTime::now_utc())
+    }
+
+    fn server_config_at(&self, host: &str, now: OffsetDateTime) -> Result<Arc<ServerConfig>, String> {
+        if let Some((made, config)) = self.configs.lock().unwrap().get(host)
+            && (*made..*made + REMADE_AFTER).contains(&now)
+        {
             return Ok(config.clone());
         }
         let mut params = CertificateParams::new(vec![host.to_string()]).map_err(|e| e.to_string())?;
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         // macOS refuses server certificates valid for more than 825 days.
-        let now = OffsetDateTime::now_utc();
         (params.not_before, params.not_after) = (now - Duration::days(1), now + Duration::days(30));
         let cert = params.signed_by(&self.leaf_key, &self.issuer).map_err(|e| e.to_string())?;
         let key = PrivatePkcs8KeyDer::from(self.leaf_key.serialize_der());
@@ -86,7 +96,10 @@ impl Ca {
         // HTTP/2 is not handled; offering only HTTP/1.1 makes clients fall back to it.
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let config = Arc::new(config);
-        self.configs.lock().unwrap().insert(host.to_string(), config.clone());
+        let mut configs = self.configs.lock().unwrap();
+        // Ones past their day are never used again; a host that does come back gets a new one.
+        configs.retain(|_, (made, _)| (*made..*made + REMADE_AFTER).contains(&now));
+        configs.insert(host.to_string(), (now, config.clone()));
         Ok(config)
     }
 }
@@ -436,6 +449,23 @@ mod tests {
         tls.read_to_string(&mut response).await.unwrap();
         assert!(response.contains("auth=[Bearer real] host=[api.example.com] path=[/x?q=1]"), "{response}");
         assert!(!response.contains("dummy"));
+    }
+
+    /// A host's certificate is reused for a day, then made again before it can expire;
+    /// a clock that goes back makes a new one too, and ones past their day are dropped.
+    #[test]
+    fn a_hosts_certificate_is_made_again_each_day() {
+        let (cert, key) = Ca::generate();
+        let ca = Ca::new(&cert, &key).unwrap();
+        let start = OffsetDateTime::now_utc();
+        let first = ca.server_config_at("api.example.com", start).unwrap();
+        assert!(Arc::ptr_eq(&first, &ca.server_config_at("api.example.com", start + Duration::hours(23)).unwrap()));
+        let later = ca.server_config_at("api.example.com", start + Duration::days(29)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &later), "made again well before the 30 days run out");
+        assert!(!Arc::ptr_eq(&later, &ca.server_config_at("api.example.com", start).unwrap()), "the clock went back");
+        ca.server_config_at("a.example.com", start).unwrap();
+        ca.server_config_at("b.example.com", start + Duration::days(2)).unwrap();
+        assert_eq!(ca.configs.lock().unwrap().keys().collect::<Vec<_>>(), ["b.example.com"], "hosts not seen for a day are dropped");
     }
 
     #[tokio::test]
