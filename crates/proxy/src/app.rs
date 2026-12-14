@@ -37,6 +37,7 @@ pub struct Config {
     #[serde(rename = "claude-code")]
     pub claude_code: Option<apps::claude_code::Config>,
     pub github: Option<apps::github::Config>,
+    pub executor: Option<apps::executor::Config>,
     /// Plain settings for tools no app covers, sent to clients as written. Never
     /// secrets: a dummy for a key belongs on its http rule.
     #[serde(default)]
@@ -66,6 +67,9 @@ pub fn rules(config: &Config, ca: Option<Arc<http::Ca>>) -> io::Result<Rules> {
     }
     if let Some(app) = &config.github {
         found.push(apps::github::app(app).map_err(io::Error::other)?);
+    }
+    if let Some(app) = &config.executor {
+        found.push(apps::executor::app(app).map_err(io::Error::other)?);
     }
     let (mut inserted, mut secrets) = (Vec::<Rule>::new(), Vec::new());
     let mut env: Vec<(String, String)> = Vec::new();

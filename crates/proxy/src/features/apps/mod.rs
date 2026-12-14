@@ -2,6 +2,7 @@
 //! environment its clients get instead of them.
 
 pub mod claude_code;
+pub mod executor;
 pub mod github;
 
 use crate::core::insert::Rule;

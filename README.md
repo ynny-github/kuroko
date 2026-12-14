@@ -142,7 +142,7 @@ deny = ["gist.github.com", "*.tracker.example"]
 - 項目には、名前、`*.` のワイルドカード、IP アドレスや範囲(`10.0.0.0/8`)を書き、`:22` のようにポートを付けられます。IPv6 の範囲にポートを付けるときは `[2001:db8::/32]:22` と書きます。ポートのない項目は、すべてのポートに当てはまります。
 - 一つの宛先に複数の項目が当てはまるときは、一番具体的な項目で決まります。名前の完全一致はワイルドカードより、`*.` の後ろが長いワイルドカードは短いものより、狭い範囲は広い範囲より、ポート付きはポートなしより強く、同じ強さなら `deny` が勝ちます。書く順番は関係ありません。上の例では `*.github.com` を許しつつ `gist.github.com` だけ止まります。
 - `default` が効くのは名前だけです。IP を直接指定した接続は、IP の範囲の `allow` に当てはまるときだけ通ります。
-- `http` の規則や app(`claude-code`、`github`)の宛先は、`allow` に書かなくても 443 番が許されます。
+- `http` の規則や app(`claude-code`、`github`、`executor`)の宛先は、`allow` に書かなくても 443 番が許されます。
 - 拒否の記録には、決め手になった項目(または `default`)が書かれます。
 
 ## 判定の規則
@@ -201,7 +201,7 @@ client 側のツールには、トークンとしてダミーの値を入れて�
 
 ### client のツールに環境変数を渡す
 
-app(下の `claude-code`、`github`)のないツールには、設定で環境変数を足せます。client は接続するたびに受け取り、シェルの環境に入れます。
+app(下の `claude-code`、`github`、`executor`)のないツールには、設定で環境変数を足せます。client は接続するたびに受け取り、シェルの環境に入れます。
 
 ```toml
 [[http]]
@@ -294,6 +294,25 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 - proxy は `api.github.com`、`uploads.github.com`、`raw.githubusercontent.com` への要求の `Authorization` を `Bearer <トークン>` に、`github.com`(git over HTTPS)への要求を `Basic`(ユーザー名 `x-access-token`)に上書きします。
 - client には `GH_TOKEN`(ダミー)が届きます。gh はこれでログイン済みとして動きます。git には何も要りません。
 - git over SSH には、下の ssh-agent を使います。
+
+## executor に proxy のユーザーの Executor のログインを使わせる
+
+[Executor](https://executor.sh) の CLI と MCP クライアントは、proxy だけが持つ Executor の資格で動きます。client にはダミーしか置かれません。
+
+```toml
+[executor]
+# token.command = ["op", "read", "op://dev/executor/pat"]   # 省略時は proxy のユーザーの executor login を使う。token.file = "..." も書ける
+# host  = "https://api.executor.sh"                          # 省略時。self-host なら自分の origin
+# hosts = ["mcp.executor.sh", "api.executor.sh"]             # 省略時。host を変えたら必須
+```
+
+- `token` を書かなければ、proxy を動かすユーザーの `executor login` のサインインを使います。先にそのユーザーで `executor login` を実行し、ブラウザの承認画面で **Access** に scoped connection(使う app と、app ごとのツール)を、**Approvals** に承認のしかたを選んでください。この絞り込みはサーバー側で固定され、client から変えられません。proxy は起動時に `executor whoami` と `executor apps credential get`(Git の credential helper)を実行してアクセストークンを受け取り、期限が近づくと同じ命令で受け取り直します。更新は CLI 自身が行います。`executor` に PATH が通っていて、そのユーザーのキーチェーン(Linux では Secret Service)が読める必要があります。サインインがなければ proxy は起動せず、途中で切れたら挿入をやめてログに出します。
+- `token` を書くと personal access token(PAT)を使います。PAT は Executor の Account settings → Tokens で作り、起動時に 1 回だけ読みます。PAT で絞れるのは組織と期限だけで、ツールや承認モードは絞れず、client 側が承認を自動にできます。CI のように、エージェント専用の組織で使うときのための選択肢です。
+- proxy は `hosts` への要求の `Authorization` を `Bearer <トークン>` に上書きします。
+- client には `EXECUTOR_ACCESS_TOKEN`(ダミー)と `EXECUTOR_HOST`(`host` の値)が届きます。executor CLI はこの 2 つで、`executor login` なしに動きます。`apps` の命令には `--organization` を付けてください(環境変数のトークンで動かすときの CLI の決まり)。Claude Code などの MCP クライアントは、`.mcp.json` に `"Authorization": "Bearer ${EXECUTOR_ACCESS_TOKEN}"` と書けば同じ資格で動きます。組織は client 側が `/org/<組織>/mcp` の URL や `--organization` で指定します。proxy は `X-Executor-Organization` に触りません。
+- self-host では、`host` に `https://` の origin を書き、`hosts` に API と MCP のホスト名を書きます。CLI は MCP の宛先を `host` の `.well-known/oauth-protected-resource/mcp` から見つけるので、API と別の名前なら両方が要ります。self-host の証明書は proxy のホストが信頼している必要があります。
+- executor CLI は、サーバーの 401 をすべて「Run executor login」と表示します。proxy 側のサインインや PAT が切れたときもそう見えます。
+- CLI は起動時に `github.com` の Release から実体を取ります。`[network]` で `github.com` を許していない client では動きません。
 
 ## ssh に proxy の鍵で署名させる
 
