@@ -1,7 +1,8 @@
 //! The `executor` app: the executor CLI and MCP clients use an Executor credential
 //! that only the proxy holds: by default the sign-in of the user running the proxy
 //! (whose grant can be limited to chosen apps, tools and an approval mode), or a
-//! personal access token.
+//! personal access token. A self-hosted Executor may be reached over plain HTTP on
+//! the proxy's side while clients keep the HTTPS origin the CLI requires.
 
 use super::App;
 use crate::core::insert::{Rule, Secret};
@@ -34,6 +35,10 @@ pub struct Config {
     /// The hosts whose `Authorization` carries the credential. Defaults for the hosted
     /// Executor; a self-hosted one must name its API and MCP hosts.
     pub hosts: Option<Vec<String>>,
+    /// Where the proxy reaches a self-hosted Executor over plain HTTP, such as
+    /// `http://localhost:4400`: requests to `hosts` go there, and the proxy's user signs
+    /// in to it. Without it, the proxy reaches `host` itself over HTTPS.
+    pub upstream: Option<String>,
 }
 
 fn cloud() -> String {
@@ -43,17 +48,18 @@ fn cloud() -> String {
 /// Every host gets the credential as a bearer. A token is read once at startup; a
 /// sign-in is read now and kept fresh in the background.
 pub fn app(config: &Config) -> Result<App, String> {
-    let name = config.host.strip_prefix("https://").filter(|rest| !rest.is_empty() && !rest.contains('/'));
-    let Some(name) = name else {
+    if !config.host.strip_prefix("https://").is_some_and(|rest| !rest.is_empty() && !rest.contains('/')) {
         return Err(format!("executor host: {} is not an https:// origin such as {CLOUD}", config.host));
-    };
+    }
     let hosts: Vec<String> = match &config.hosts {
         Some(hosts) if !hosts.is_empty() => hosts.clone(),
         Some(_) => return Err("executor hosts: the list is empty".to_string()),
         None if config.host == CLOUD => CLOUD_HOSTS.iter().map(|h| h.to_string()).collect(),
         None => return Err(format!("executor hosts: needed when host is not {CLOUD}")),
     };
-    let rules = match &config.token {
+    let address = config.upstream.as_deref().map(plain_address).transpose()?;
+    let origin = config.upstream.as_deref().unwrap_or(&config.host);
+    let mut rules: Vec<Rule> = match &config.token {
         Some(source) => {
             let token = source.read().map_err(|e| format!("executor token: {e}"))?;
             hosts
@@ -63,22 +69,34 @@ pub fn app(config: &Config) -> Result<App, String> {
         }
         None => {
             let login = Arc::new(Login {
-                host: config.host.clone(),
-                name: name.to_string(),
-                current: Mutex::new(read(&config.host, name)?),
+                origin: origin.to_string(),
+                current: Mutex::new(read(origin)?),
             });
             tokio::spawn(keep_fresh(login.clone()));
             hosts.iter().map(|host| Rule::looked_up(host, "Authorization", login.clone())).collect::<Result<_, _>>()?
         }
     };
+    for rule in &mut rules {
+        rule.upstream = address.clone();
+    }
     let env = vec![("EXECUTOR_ACCESS_TOKEN".to_string(), DUMMY.to_string()), ("EXECUTOR_HOST".to_string(), config.host.clone())];
     Ok(App { rules, env })
 }
 
+/// The `host:port` of an `http://` origin with no path; the CLI's own rule for such
+/// an origin is loopback only, so a port is always written.
+fn plain_address(upstream: &str) -> Result<String, String> {
+    let fail = || format!("executor upstream: {upstream} is not an http:// origin with a port, such as http://localhost:4400");
+    let address = upstream.strip_prefix("http://").filter(|rest| !rest.contains('/')).ok_or_else(fail)?;
+    let (_, port) = address.rsplit_once(':').ok_or_else(fail)?;
+    port.parse::<u16>().map_err(|_| fail())?;
+    Ok(address.to_string())
+}
+
 /// The proxy user's sign-in, as the CLI's Git credential helper hands it out.
 pub struct Login {
-    host: String,
-    name: String,
+    /// The origin the sign-in is to: `upstream`, or else `host`.
+    origin: String,
     current: Mutex<Session>,
 }
 
@@ -124,13 +142,18 @@ fn executor(args: &[&str], stdin: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// The sign-in for `host`: the helper wants the organization in the Git path, so ask
+/// The sign-in to `origin`: the helper wants the organization in the Git path, so ask
 /// `whoami` for it first. The helper renews the sign-in itself when it is due.
-fn read(host: &str, name: &str) -> Result<Session, String> {
-    let signed_out = |e: String| format!("{e}; run executor login --host {host} as the proxy's user, limiting the grant to what clients may use");
-    let organization = organization(&executor(&["whoami", "--host", host], "").map_err(signed_out)?)?;
-    let input = format!("protocol=https\nhost={name}\npath=git/{organization}/kuroko\n");
-    session(&executor(&["apps", "credential", "get"], &input).map_err(signed_out)?)
+fn read(origin: &str) -> Result<Session, String> {
+    let signed_out = |e: String| format!("{e}; run executor login --host {origin} as the proxy's user, limiting the grant to what clients may use");
+    let organization = organization(&executor(&["whoami", "--host", origin], "").map_err(signed_out)?)?;
+    session(&executor(&["apps", "credential", "get"], &helper_input(origin, &organization)).map_err(signed_out)?)
+}
+
+/// What Git would tell the helper about a remote at `origin`.
+fn helper_input(origin: &str, organization: &str) -> String {
+    let (protocol, host) = origin.split_once("://").unwrap_or(("https", origin));
+    format!("protocol={protocol}\nhost={host}\npath=git/{organization}/kuroko\n")
 }
 
 fn organization(whoami: &str) -> Result<String, String> {
@@ -164,8 +187,8 @@ async fn keep_fresh(login: Arc<Login>) {
         if now() + MARGIN.as_secs() < login.current.lock().unwrap().expires_at {
             continue;
         }
-        let (host, name) = (login.host.clone(), login.name.clone());
-        match tokio::task::spawn_blocking(move || read(&host, &name)).await {
+        let origin = login.origin.clone();
+        match tokio::task::spawn_blocking(move || read(&origin)).await {
             Ok(Ok(session)) => *login.current.lock().unwrap() = session,
             Ok(Err(e)) => eprintln!("kuroko: could not renew the executor sign-in: {e}"),
             Err(e) => eprintln!("kuroko: could not renew the executor sign-in: {e}"),
@@ -211,6 +234,21 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_upstream_is_where_the_requests_go() {
+        let self_hosted = "host = \"https://executor.local\"\nhosts = [\"executor.local\"]\n";
+        let app = made(&format!("{self_hosted}upstream = \"http://localhost:4400\"")).unwrap();
+        assert_eq!(app.rules[0].upstream.as_deref(), Some("localhost:4400"));
+        assert!(
+            app.env.contains(&("EXECUTOR_HOST".to_string(), "https://executor.local".to_string())),
+            "clients still see host"
+        );
+        assert_eq!(made(self_hosted).unwrap().rules[0].upstream, None);
+        for bad in ["https://localhost:4400", "http://localhost", "http://localhost:4400/", "http://localhost:x"] {
+            assert!(made(&format!("{self_hosted}upstream = \"{bad}\"")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn the_token_is_optional_and_read_at_startup() {
         assert_eq!(toml::from_str::<Config>("").unwrap().token, None, "without a token the sign-in is used");
         assert!(toml::from_str::<Config>("org = \"x\"").is_err());
@@ -221,6 +259,8 @@ mod tests {
     fn the_sign_in_comes_from_the_clis_credential_helper() {
         assert_eq!(organization(r#"{"host":"https://api.executor.sh","organization":"acme","access":"all"}"#).unwrap(), "acme");
         assert!(organization("Not signed in").is_err());
+        assert_eq!(helper_input(CLOUD, "acme"), "protocol=https\nhost=api.executor.sh\npath=git/acme/kuroko\n");
+        assert_eq!(helper_input("http://localhost:4400", "acme"), "protocol=http\nhost=localhost:4400\npath=git/acme/kuroko\n");
         let read = session("username=executor\npassword=tok_real\npassword_expiry_utc=1700000000\n\n").unwrap();
         assert_eq!(
             read,
@@ -236,8 +276,7 @@ mod tests {
     #[test]
     fn an_expired_sign_in_is_not_inserted() {
         let login = Login {
-            host: CLOUD.into(),
-            name: "api.executor.sh".into(),
+            origin: CLOUD.into(),
             current: Mutex::new(Session {
                 token: "tok_real".into(),
                 expires_at: now() + 3600,

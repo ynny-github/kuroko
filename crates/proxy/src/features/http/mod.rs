@@ -221,6 +221,18 @@ async fn upstream_tls(
     tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(io::Error::other("connect timed out")))
 }
 
+/// The connection the request goes on over: HTTPS to the real host, or plain HTTP to
+/// the address the rule names instead. That address comes from the proxy's own
+/// configuration, so the internal-address check does not apply.
+async fn open_upstream(client: &Client, config: Arc<ClientConfig>, rule: &Rule, name: &str, port: u16) -> io::Result<(Stream, Option<String>)> {
+    let Some(address) = &rule.upstream else {
+        return upstream_tls(client, config, name, port).await.map(|(tls, via)| (Box::new(tls) as Stream, via));
+    };
+    let connect = tokio::net::TcpStream::connect(address);
+    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, connect).await.unwrap_or_else(|_| Err(io::Error::other("connect timed out")))?;
+    Ok((Box::new(tcp), None))
+}
+
 /// The HTTPS port a request goes on to. HTTP's default port means HTTPS's default
 /// port; any other port is taken to serve HTTPS itself.
 fn upstream_port(tls: bool, port: u16) -> u16 {
@@ -229,7 +241,7 @@ fn upstream_port(tls: bool, port: u16) -> u16 {
 
 /// HTTPS from the client is opened with a certificate from the proxy's CA; plain
 /// HTTP is taken as is. Either way the request goes on over verified HTTPS, so the
-/// secret only ever travels encrypted.
+/// secret only ever travels encrypted, unless the rule names a plain HTTP upstream.
 async fn intercept(
     ca: Arc<Ca>,
     upstream: Arc<ClientConfig>,
@@ -281,7 +293,7 @@ async fn intercept(
         })
     };
     if !tls {
-        return match upstream_tls(&client, upstream, &name, port).await {
+        return match open_upstream(&client, upstream, &rule, &name, port).await {
             Ok((up, via)) => relay(stream, up, &name, port, header, report(via)).await,
             Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
         };
@@ -300,7 +312,7 @@ async fn intercept(
         }
         _ => return client.log(proto, src, &dst, Some(&name), "deny", "TLS handshake with the client failed"),
     };
-    match upstream_tls(&client, upstream, &name, port).await {
+    match open_upstream(&client, upstream, &rule, &name, port).await {
         Ok((up, via)) => relay(opened, up, &name, port, header, report(via)).await,
         Err(e) => client.log(proto, src, &dst, Some(&name), "error", &format!("upstream: {e}")),
     }
@@ -571,6 +583,32 @@ mod tests {
         let inserted = fetch(&inserter, via, trusting, 1).await.expect("inserted through the upstream");
         assert!(inserted.contains("auth=[Bearer real]"), "{inserted}");
         assert_eq!(*upstream.1.lock().unwrap(), ["localhost:1"]);
+    }
+
+    /// A rule naming an upstream address sends the request there over plain HTTP,
+    /// with the header inserted and the Host still the name the client used.
+    #[tokio::test]
+    async fn a_rule_with_an_upstream_goes_there_over_plain_http() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let echo = service_fn(|request: Request<Incoming>| async move {
+                    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+                    Ok::<_, std::convert::Infallible>(Response::new(format!("auth=[{}] host=[{}]", header("authorization"), header("host"))))
+                });
+                tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(tcp), echo));
+            }
+        });
+        let (cert, key) = Ca::generate();
+        let ca = Arc::new(Ca::new(&cert, &key).unwrap());
+        let mut rule = Rule::fixed("localhost", "authorization", "Bearer real").unwrap();
+        rule.upstream = Some(address);
+        let inserter = Inserter::new(vec![rule], ca.clone(), upstream_config().unwrap());
+        let client = Client::new("c".into(), Box::new(Open), Arc::default());
+        let seen = fetch(&inserter, client, client_trusting(&ca.pem), 443).await.expect("inserted");
+        assert!(seen.contains("auth=[Bearer real] host=[localhost]"), "{seen}");
     }
 
     #[test]

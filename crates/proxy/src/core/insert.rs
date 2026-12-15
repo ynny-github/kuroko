@@ -26,6 +26,10 @@ pub struct Rule {
     pub host: String,
     pub header: HeaderName,
     pub value: Arc<dyn Secret>,
+    /// An address such as `localhost:4400` the request goes on to over plain HTTP,
+    /// instead of HTTPS to the host itself. Named by the proxy's own configuration;
+    /// the secret travels unencrypted to it.
+    pub upstream: Option<String>,
 }
 
 impl Rule {
@@ -35,12 +39,12 @@ impl Rule {
         let fail = |what: &str| format!("rule for {host}: {what}");
         let mut value = HeaderValue::from_str(value).map_err(|_| fail("the value has characters a header cannot carry"))?;
         value.set_sensitive(true);
-        Ok(Rule { host: host.to_string(), header: header_name(host, header)?, value: Arc::new(Fixed(value)) })
+        Ok(Rule { host: host.to_string(), header: header_name(host, header)?, value: Arc::new(Fixed(value)), upstream: None })
     }
 
     /// A header whose value is looked up for each request.
     pub fn looked_up(host: &str, header: &str, value: Arc<dyn Secret>) -> Result<Rule, String> {
-        Ok(Rule { host: host.to_string(), header: header_name(host, header)?, value })
+        Ok(Rule { host: host.to_string(), header: header_name(host, header)?, value, upstream: None })
     }
 }
 

@@ -304,6 +304,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 # token.command = ["op", "read", "op://dev/executor/pat"]   # 省略時は proxy のユーザーの executor login を使う。token.file = "..." も書ける
 # host  = "https://api.executor.sh"                          # 省略時。self-host なら自分の origin
 # hosts = ["mcp.executor.sh", "api.executor.sh"]             # 省略時。host を変えたら必須
+# upstream = "http://localhost:4400"                         # self-host に proxy から平文で届くとき。省略時は host に https でつなぐ
 ```
 
 - `token` を書かなければ、proxy を動かすユーザーの `executor login` のサインインを使います。先にそのユーザーで `executor login` を実行し、ブラウザの承認画面で **Access** に scoped connection(使う app と、app ごとのツール)を、**Approvals** に承認のしかたを選んでください。この絞り込みはサーバー側で固定され、client から変えられません。proxy は起動時に `executor whoami` と `executor apps credential get`(Git の credential helper)を実行してアクセストークンを受け取り、期限が近づくと同じ命令で受け取り直します。更新は CLI 自身が行います。`executor` に PATH が通っていて、そのユーザーのキーチェーン(Linux では Secret Service)が読める必要があります。サインインがなければ proxy は起動せず、途中で切れたら挿入をやめてログに出します。
@@ -311,6 +312,7 @@ client の Claude Code は、proxy を動かしているユーザーの Claude C
 - proxy は `hosts` への要求の `Authorization` を `Bearer <トークン>` に上書きします。
 - client には `EXECUTOR_ACCESS_TOKEN`(ダミー)と `EXECUTOR_HOST`(`host` の値)が届きます。executor CLI はこの 2 つで、`executor login` なしに動きます。`apps` の命令には `--organization` を付けてください(環境変数のトークンで動かすときの CLI の決まり)。Claude Code などの MCP クライアントは、`.mcp.json` に `"Authorization": "Bearer ${EXECUTOR_ACCESS_TOKEN}"` と書けば同じ資格で動きます。組織は client 側が `/org/<組織>/mcp` の URL や `--organization` で指定します。proxy は `X-Executor-Organization` に触りません。
 - self-host では、`host` に `https://` の origin を書き、`hosts` に API と MCP のホスト名を書きます。CLI は MCP の宛先を `host` の `.well-known/oauth-protected-resource/mcp` から見つけるので、API と別の名前なら両方が要ります。self-host の証明書は proxy のホストが信頼している必要があります。
+- self-host に TLS を用意したくないときは `upstream` を書きます。proxy は `hosts` への要求を、client との間は proxy の CA の https のまま、`upstream` へは平文の http で中継し、proxy のユーザーのサインインも `upstream` に対して行います(`executor login --host http://localhost:4400`)。Executor の container を proxy と同じ機械で動かすか、ssh の port forward で proxy の loopback に出してください。CLI が http を受け付けるのは loopback だけです。Executor 側は `BETTER_AUTH_URL` を既定の `http://localhost:4400` のままにします。トークンの検証は Host が設定済みの origin と違えばその origin に倒れるので、`host` の名前は Executor に知らせなくて構いません。client から見える名前は `host` のままで、`EXECUTOR_HOST` も変わりません。proxy と `upstream` の間はトークンが平文で流れるので、loopback か信頼できる網の中だけで使ってください。
 - executor CLI は、サーバーの 401 をすべて「Run executor login」と表示します。proxy 側のサインインや PAT が切れたときもそう見えます。
 - CLI は起動時に `github.com` の Release から実体を取ります。`[network]` で `github.com` を許していない client では動きません。
 
