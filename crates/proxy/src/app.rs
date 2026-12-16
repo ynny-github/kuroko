@@ -65,6 +65,9 @@ pub struct Rules {
 
 /// `ca` is needed only when there are rules that insert secrets.
 pub fn rules(config: &Config, ca: Option<Arc<http::Ca>>) -> io::Result<Rules> {
+    if config.dns.is_some() && config.tun.is_none() {
+        return Err(io::Error::other("[dns] needs [tun]: its answers belong to the TUN's client"));
+    }
     let mut found = Vec::new();
     if let Some(app) = &config.claude_code {
         found.push(apps::claude_code::app(app).map_err(io::Error::other)?);
@@ -124,9 +127,6 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     let (ca, ca_pem) = http::load_ca(&state)?;
     let rules = rules(&config, Some(ca))?;
     let network = rules.network;
-    if config.dns.is_some() && config.tun.is_none() {
-        return Err(io::Error::other("[dns] needs [tun]: its answers belong to the TUN's client"));
-    }
     if let Some(tun) = &config.tun {
         let client = Client::new(tun.client.clone(), network.for_client(), rules.plugins.clone());
         let device = tun::open(&tun.device)?;
@@ -188,15 +188,11 @@ mod tests {
         assert!("[dns]\nlisten = \"100.64.0.1:53\"\nport = 53".parse::<Config>().is_err());
     }
 
-    #[tokio::test]
-    async fn dns_needs_the_tun_client() {
-        let dir = std::env::temp_dir().join(format!("kuroko-app-{}", std::process::id()));
-        let state = State::open(&dir).unwrap();
+    #[test]
+    fn dns_needs_the_tun_client() {
         let config: Config = "[dns]\nlisten = \"127.0.0.1:0\"".parse().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let err = serve(listener, state, config).await.unwrap_err();
+        let err = rules(&config, None).err().expect("refused");
         assert!(err.to_string().contains("[dns] needs [tun]"), "{err}");
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
