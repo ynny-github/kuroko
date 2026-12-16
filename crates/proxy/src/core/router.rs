@@ -3,7 +3,7 @@
 //! client's network rules, the services at fixed addresses, and the interceptors of
 //! named hosts are plugged in through the traits here.
 
-use futures::{SinkExt, StreamExt};
+use futures::{Sink, SinkExt, StreamExt};
 use netstack_smoltcp::{StackBuilder, TcpListener, UdpSocket, udp::UdpMsg};
 use serde_json::json;
 use std::collections::HashMap;
@@ -131,6 +131,11 @@ impl Client {
         self.destinations.named(host, port)
     }
 
+    /// The answer to a DNS query under the client's rules, with its stand-in addresses.
+    pub fn answer_dns(&self, query: &[u8]) -> Option<DnsAnswer> {
+        self.destinations.answer_dns(query)
+    }
+
     /// The addresses to try, in the order the resolver gave them, either family.
     pub async fn resolve(&self, target: &Target) -> io::Result<Vec<SocketAddr>> {
         let (name, port) = match target {
@@ -246,6 +251,20 @@ pub async fn run<T>(io: T, client: Arc<Client>) -> io::Result<()>
 where
     T: AsyncRead + AsyncWrite + Send + 'static,
 {
+    let codec = LengthDelimitedCodec::builder().max_frame_length(MAX_PACKET).new_codec();
+    let (io_sink, io_stream) = Framed::new(io, codec).split();
+    let from_client = io_stream.map(|packet| packet.map(|bytes| bytes.to_vec()));
+    let to_client = io_sink.with(|packet: Vec<u8>| futures::future::ready(Ok::<_, io::Error>(Bytes::from(packet))));
+    run_packets(from_client, to_client, client).await
+}
+
+/// Routes one client's traffic, given as IP packets from wherever they come (the
+/// carrier's connection, a TUN). Returns when `from_client` ends or either side fails.
+pub async fn run_packets<I, O>(mut from_client: I, mut to_client: O, client: Arc<Client>) -> io::Result<()>
+where
+    I: futures::Stream<Item = io::Result<Vec<u8>>> + Unpin + Send + 'static,
+    O: Sink<Vec<u8>, Error = io::Error> + Unpin + Send + 'static,
+{
     let (stack, runner, udp, tcp) = StackBuilder::default().enable_tcp(true).enable_udp(true).enable_icmp(false).build()?;
     if let Some(runner) = runner {
         tokio::spawn(runner);
@@ -253,19 +272,16 @@ where
     tokio::spawn(serve_tcp(tcp.expect("tcp enabled"), client.clone()));
     tokio::spawn(serve_udp(udp.expect("udp enabled"), client));
 
-    let codec = LengthDelimitedCodec::builder().max_frame_length(MAX_PACKET).new_codec();
-    let (mut io_sink, mut io_stream) = Framed::new(io, codec).split();
     let (mut stack_sink, mut stack_stream) = stack.split();
-
     let outbound = async {
         while let Some(packet) = stack_stream.next().await {
-            io_sink.send(Bytes::from(packet?)).await?;
+            to_client.send(packet?).await?;
         }
         Ok::<_, io::Error>(())
     };
     let inbound = async {
-        while let Some(packet) = io_stream.next().await {
-            stack_sink.send(packet?.to_vec()).await?;
+        while let Some(packet) = from_client.next().await {
+            stack_sink.send(packet?).await?;
         }
         Ok::<_, io::Error>(())
     };
@@ -564,6 +580,23 @@ mod tests {
         assert_eq!(&reply[8..24], &dst.octets(), "from the address the client called");
         assert_eq!(&reply[24..40], &src.octets());
         assert_eq!(reply[40 + 13] & 0x12, 0x12, "SYN and ACK set");
+    }
+
+    #[tokio::test]
+    async fn packets_go_through_without_a_byte_stream() {
+        let (mut to_router, from_client) = futures::channel::mpsc::channel::<io::Result<Vec<u8>>>(8);
+        let (to_client, mut from_router) = futures::channel::mpsc::channel::<Vec<u8>>(8);
+        let to_client = to_client.sink_map_err(|e| io::Error::other(e.to_string()));
+        tokio::spawn(run_packets(from_client, to_client, open_client()));
+        let (src, dst): (Ipv6Addr, Ipv6Addr) = ("fd00::2".parse().unwrap(), "2001:db8::1".parse().unwrap());
+        to_router.send(Ok(syn6(src, dst, 40000, 443))).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), from_router.next()).await.expect("no reply").unwrap();
+        assert_eq!(reply[40 + 13] & 0x12, 0x12, "SYN and ACK set");
+    }
+
+    #[test]
+    fn a_client_answers_dns_through_its_destinations() {
+        assert!(open_client().answer_dns(b"\x00\x01").is_none(), "Open answers nothing");
     }
 
     #[test]
