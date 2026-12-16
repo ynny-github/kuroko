@@ -110,7 +110,9 @@ pub fn point_dns_for_tailscale(proxy_ip: &str) -> Result<(), String> {
 
 /// At uninstall: our rules go, and pf and name resolution are as they were.
 pub fn release() -> Result<(), String> {
-    pfctl(&["-a", ANCHOR, "-F", "all"], None)?;
+    // Best effort: with --tailscale the anchor was never filled, and name resolution
+    // must be restored whatever pf says.
+    let _ = pfctl(&["-a", ANCHOR, "-F", "all"], None);
     release_pf();
     restore_dns()
 }
@@ -145,7 +147,11 @@ fn point_dns_at(server: &str) -> Result<(), String> {
         fs::write(SAVED_DNS, saved).map_err(|e| format!("{SAVED_DNS}: {e}"))?;
     }
     for service in &services {
-        run("/usr/sbin/networksetup", &["-setdnsservers", service, server])?;
+        // Set only when it differs: this runs on a timer in Tailscale mode, and setting
+        // the servers flushes the resolver's cache.
+        if run("/usr/sbin/networksetup", &["-getdnsservers", service])?.trim() != server {
+            run("/usr/sbin/networksetup", &["-setdnsservers", service, server])?;
+        }
     }
     Ok(())
 }

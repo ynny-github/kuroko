@@ -133,7 +133,7 @@ client のホストで TUN を作らず、Tailscale に proxy まで運ばせる
 proxy のホストでは、root が一度だけ次を用意します。kuroko は TUN を作らず、経路にも触りません。再起動後も保つには、systemd の unit などに置いてください。
 
 ```sh
-ip tuntap add mode tun user "$(id -un)" name kuroko0 && ip link set kuroko0 up   # proxy を動かすユーザーで開ける TUN
+ip tuntap add mode tun user kuroko name kuroko0 && ip link set kuroko0 up   # `kuroko` は proxy を動かすユーザー名に置き換える
 ip rule add iif tailscale0 lookup 209 && ip -6 rule add iif tailscale0 lookup 209
 ip route add default dev kuroko0 table 209 && ip -6 route add default dev kuroko0 table 209
 sysctl -w net.ipv4.conf.kuroko0.rp_filter=2          # 返事の送信元は宛先の IP なので、厳密な検査だと落ちる

@@ -167,7 +167,15 @@ async fn start(invitation: Invitation, features: &Features, tunnel: Option<&Tunn
                         let (mut to_tun, mut from_tun) = (&mut **tun).split();
                         carry(live, &mut to_tun, &mut from_tun).await
                     }
-                    None => idle(live).await,
+                    None => {
+                        let ip = proxy_ip.clone();
+                        idle(live, KEEP_DNS, || {
+                            if let Err(e) = os::point_dns_for_tailscale(&ip) {
+                                eprintln!("kuroko-client: could not point name resolution at the proxy: {e}");
+                            }
+                        })
+                        .await
+                    }
                 };
                 eprintln!("kuroko-client: connection to the proxy lost: {lost}");
                 wait = Duration::from_secs(1);
@@ -208,12 +216,28 @@ fn after_connect(features: &[Arc<dyn Feature>], joined: &Joined, tailscale: bool
 }
 
 /// A session that carries nothing: holds the connection so revocation is noticed
-/// and the environment is refreshed on reconnect. Ends when the proxy closes it.
-pub async fn idle(stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> io::Error {
+/// and the environment is refreshed on reconnect, and runs `keep` every `every` (the
+/// resolver setting, which tailscaled's link takes with it when tailscaled restarts).
+/// Ends when the proxy closes the connection.
+pub async fn idle(stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, every: Duration, mut keep: impl FnMut()) -> io::Error {
     let mut nothing_in = futures::stream::pending::<io::Result<Vec<u8>>>();
     let mut nothing_out = futures::sink::drain::<Vec<u8>>().sink_map_err(|e: std::convert::Infallible| match e {});
-    carry(stream, &mut nothing_out, &mut nothing_in).await
+    let kept = async {
+        let mut timer = tokio::time::interval(every);
+        timer.tick().await; // the first tick is now; the connect just did this
+        loop {
+            timer.tick().await;
+            keep();
+        }
+    };
+    tokio::select! {
+        lost = carry(stream, &mut nothing_out, &mut nothing_in) => lost,
+        _ = kept => unreachable!("the timer never ends"),
+    }
 }
+
+/// How often an idle session puts the resolver setting back.
+const KEEP_DNS: Duration = Duration::from_secs(30);
 
 /// Hands an invitation to the running carrier and reports what happened.
 pub async fn join(invitation: Invitation, features: &[Arc<dyn Feature>]) -> Result<(), String> {
@@ -310,9 +334,24 @@ mod tests {
     #[tokio::test]
     async fn an_idle_session_ends_when_the_proxy_closes() {
         let (ours, proxy) = tokio::io::duplex(1024);
-        let ended = tokio::spawn(idle(ours));
+        let ended = tokio::spawn(idle(ours, Duration::from_secs(3600), || {}));
         drop(proxy);
         let err = tokio::time::timeout(Duration::from_secs(2), ended).await.expect("did not end").unwrap();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// tailscaled recreates its link when it restarts, taking the resolver setting with
+    /// it, while the session survives: the setting is put back on a timer, not only on connect.
+    #[tokio::test]
+    async fn an_idle_session_keeps_the_resolver_pointed() {
+        let (ours, _proxy) = tokio::io::duplex(1024);
+        let kept = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = kept.clone();
+        let session = tokio::spawn(idle(ours, Duration::from_millis(10), move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        session.abort();
+        assert!(kept.load(std::sync::atomic::Ordering::Relaxed) >= 2, "pointed again while idle");
     }
 }
