@@ -8,9 +8,11 @@ use crate::core::state::State;
 use crate::features::{apps, dns, http, join, network, service, ssh, tun, upstream};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
 /// The config file. Every client gets the same rules; rules per client are left
@@ -127,13 +129,14 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     let (ca, ca_pem) = http::load_ca(&state)?;
     let rules = rules(&config, Some(ca))?;
     let network = rules.network;
+    let mut inputs = Vec::new();
     if let Some(tun) = &config.tun {
         let client = Client::new(tun.client.clone(), network.for_client(), rules.plugins.clone());
         let device = tun::open(&tun.device)?;
-        tokio::spawn(tun::carry(device, client.clone()));
+        inputs.push(("tun", tokio::spawn(tun::carry(device, client.clone()))));
         if let Some(dns) = &config.dns {
             let socket = tokio::net::UdpSocket::bind(dns.listen).await.map_err(|e| io::Error::other(format!("{}: {e}", dns.listen)))?;
-            tokio::spawn(dns::serve(socket, client, dns.clone()));
+            inputs.push(("dns", tokio::spawn(dns::serve(socket, client, dns.clone()))));
         }
     }
     let setup = Setup {
@@ -144,7 +147,24 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
         destinations: Box::new(move || network.for_client()),
         plugins: rules.plugins,
     };
-    crate::core::serve::serve(listener, state, setup).await
+    until_any_ends(crate::core::serve::serve(listener, state, setup), inputs).await
+}
+
+/// Serves until the listener fails or any input ends. An input that stops leaves
+/// the proxy half-working, so its end is an error too, for the service manager to restart.
+async fn until_any_ends(serving: impl Future<Output = io::Result<()>>, inputs: Vec<(&'static str, JoinHandle<io::Result<()>>)>) -> io::Result<()> {
+    if inputs.is_empty() {
+        return serving.await;
+    }
+    let ended = futures::future::select_all(inputs.into_iter().map(|(name, task)| Box::pin(async move { (name, task.await) })));
+    tokio::select! {
+        result = serving => result,
+        ((name, result), _, _) = ended => Err(match result {
+            Ok(Ok(())) => io::Error::other(format!("the {name} input ended")),
+            Ok(Err(e)) => io::Error::other(format!("the {name} input failed: {e}")),
+            Err(e) => io::Error::other(format!("the {name} input stopped: {e}")),
+        }),
+    }
 }
 
 /// One client's router under the config's rules, without a CA: for running a client
@@ -193,6 +213,15 @@ mod tests {
         let config: Config = "[dns]\nlisten = \"127.0.0.1:0\"".parse().unwrap();
         let err = rules(&config, None).err().expect("refused");
         assert!(err.to_string().contains("[dns] needs [tun]"), "{err}");
+    }
+
+    /// An input that stops (the TUN gone, the DNS socket failed) must stop the proxy, so
+    /// the service manager restarts it, rather than leave it running without that input.
+    #[tokio::test]
+    async fn the_proxy_ends_when_an_input_ends() {
+        let input = tokio::spawn(async { Ok::<(), io::Error>(()) });
+        let err = until_any_ends(std::future::pending(), vec![("tun", input)]).await.unwrap_err();
+        assert!(err.to_string().contains("tun"), "{err}");
     }
 
     #[test]

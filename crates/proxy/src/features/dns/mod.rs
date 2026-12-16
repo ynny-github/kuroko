@@ -6,6 +6,7 @@
 use crate::core::names::matches;
 use crate::core::router::Client;
 use serde::Deserialize;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,11 +38,11 @@ pub fn passes_through(patterns: &[String], name: &str) -> bool {
 }
 
 /// Serves queries on `socket` until it fails.
-pub async fn serve(socket: UdpSocket, client: Arc<Client>, config: Config) {
+pub async fn serve(socket: UdpSocket, client: Arc<Client>, config: Config) -> io::Result<()> {
     let socket = Arc::new(socket);
     let mut buf = vec![0u8; MAX_QUERY];
     loop {
-        let Ok((n, src)) = socket.recv_from(&mut buf).await else { return };
+        let (n, src) = socket.recv_from(&mut buf).await?;
         let query = buf[..n].to_vec();
         let Some(name) = question(&query) else { continue };
         let (socket, client, config) = (socket.clone(), client.clone(), config.clone());
@@ -72,15 +73,18 @@ fn question(packet: &[u8]) -> Option<String> {
     Some(packet.questions.first()?.qname.to_string())
 }
 
-/// Sends the query to the upstream as it is and returns its reply as it is.
-async fn ask(upstream: &SocketAddr, query: &[u8]) -> std::io::Result<Vec<u8>> {
+/// Sends the query to the upstream as it is and returns its reply as it is. The socket
+/// is connected, so only the upstream's datagrams count as the reply, and a closed
+/// port fails at once.
+async fn ask(upstream: &SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
     let any: std::net::IpAddr = if upstream.is_ipv4() { std::net::Ipv4Addr::UNSPECIFIED.into() } else { std::net::Ipv6Addr::UNSPECIFIED.into() };
     let socket = UdpSocket::bind((any, 0)).await?;
-    socket.send_to(query, upstream).await?;
+    socket.connect(upstream).await?;
+    socket.send(query).await?;
     let mut buf = vec![0u8; MAX_QUERY];
     let n = match tokio::time::timeout(UPSTREAM_TIMEOUT, socket.recv(&mut buf)).await {
         Ok(received) => received?,
-        Err(_) => return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "upstream timed out")),
+        Err(_) => return Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timed out")),
     };
     buf.truncate(n);
     Ok(buf)
@@ -200,6 +204,15 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(500), asker.recv_from(&mut buf)).await.is_err(), "no reply");
         asker.send_to(&ask_for("example.com"), listen).await.unwrap();
         assert!(tokio::time::timeout(Duration::from_secs(2), asker.recv_from(&mut buf)).await.is_ok(), "still serving");
+    }
+
+    /// The socket is connected to the upstream, so a closed port fails at once instead
+    /// of waiting out the timeout, and a datagram from anyone else is not taken as the reply.
+    #[tokio::test]
+    async fn a_dead_upstream_fails_fast() {
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let asked = tokio::time::timeout(Duration::from_secs(1), ask(&closed, &ask_for("x.ts.net"))).await;
+        assert!(asked.expect("waited for the timeout instead of failing").is_err());
     }
 
     #[test]
