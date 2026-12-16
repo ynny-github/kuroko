@@ -1,6 +1,6 @@
 # Tailscale の exit node が運んだ通信を、proxy が TUN から受ける
 
-状態: 提案(未実装)。
+状態: 実装済み。実機での確認(README の手順)は未了。
 
 client が proxy に届く経路は、これまで client のホストの TUN と carrier の TLS だった。別の場所にある client を Tailscale 越しに proxy へ届けたいが、`kuroko-client` の流し分けは同じホストの tailscaled の通信も TUN に入れるので、carrier が proxy に届く道(Tailscale)と、Tailscale が外に出る道(carrier)が互いに依存して、どちらも立ち上がらない。そこで、packet を運ぶ役だけを Tailscale に渡す形を足す。proxy のホストを Tailscale の exit node にし、client(エージェントのホスト)の全通信を exit node に運ばせ、exit node に届いた転送の packet を、proxy が TUN から直接読む。それ以外(参加、CA の信頼、ダミーの環境変数、ssh の署名、宛先の判定、secret の挿入、名前解決の答え)は、今までどおり kuroko が行う。
 

@@ -126,6 +126,51 @@ sniff = true
 
 判定の記録は、1 件につき 1 行の JSON で標準エラーに出ます。
 
+### Tailscale の exit node で運ぶ
+
+client のホストで TUN を作らず、Tailscale に proxy まで運ばせる形もあります([ADR 0019](docs/adr/0019-receive-tailscale-exit-node-traffic-through-a-tun-on-the-proxy.md))。proxy のホスト(Linux)を Tailscale の exit node にし、client は exit node を選ぶだけで全通信が proxy のホストに届きます。proxy はそこに転送されてきた packet を TUN から読み、判定と挿入を今までどおり行います。client 側の `kuroko-client` は、参加、CA の信頼、環境変数、ssh の署名、名前解決の向け先だけを担います。
+
+proxy のホストでは、root が一度だけ次を用意します。kuroko は TUN を作らず、経路にも触りません。再起動後も保つには、systemd の unit などに置いてください。
+
+```sh
+ip tuntap add mode tun user "$(id -un)" name kuroko0 && ip link set kuroko0 up   # proxy を動かすユーザーで開ける TUN
+ip rule add iif tailscale0 lookup 209 && ip -6 rule add iif tailscale0 lookup 209
+ip route add default dev kuroko0 table 209 && ip -6 route add default dev kuroko0 table 209
+sysctl -w net.ipv4.conf.kuroko0.rp_filter=2          # 返事の送信元は宛先の IP なので、厳密な検査だと落ちる
+nft add table inet kuroko-exit
+nft add chain inet kuroko-exit forward '{ type filter hook forward priority 0; }'
+nft add rule inet kuroko-exit forward iifname tailscale0 oifname != kuroko0 drop   # 経路の規則が消えても、素の exit node にならない
+setcap cap_net_bind_service=+ep "$(command -v kuroko)"   # 53 番で待ち受けるため
+tailscale up --advertise-exit-node --snat-subnet-routes=false   # 送信元の 100.x を残す
+```
+
+proxy の設定には、その TUN と、client からの名前解決を受ける口を書きます。
+
+```toml
+[tun]
+device = "kuroko0"
+client = "tailnet"          # 判定の記録に出る名前。exit node を使う全 client がこの名前になる
+
+[dns]
+listen = "100.64.0.10:53"   # proxy のホストの tailnet の IP
+passthrough = ["*.tailnet-name.ts.net"]   # tailnet の名前は 100.100.100.100 にそのまま聞く(MagicDNS)
+```
+
+- `[dns]` は `[tun]` の client の対応表で仮の IP を答えるので、`[tun]` なしでは起動しません。`passthrough` に書いた名前だけ、proxy のホストの tailscaled の resolver(`upstream`、既定 `100.100.100.100:53`)にそのまま聞いて本物の答えを返します。client はその名前へは exit node を経由せず、tailnet の経路で直接つながります。
+- 送信元を残すために `--snat-subnet-routes=false` を使います。Tailscale はこの flag が exit node の通信にも効くのを不具合として扱っているので(issue #18725)、効かなくなったら `tailscale0` から入る packet を conntrack の対象外(`notrack`)にしてください。
+
+client のホストでは、Tailscale を入れて exit node を選び、Tailscale に resolver を触らせないようにしてから、`--tailscale` でセットアップします。招待のアドレスには proxy のホストの tailnet の IP を書きます。
+
+```sh
+tailscale up --exit-node=<proxy のホスト名> --accept-dns=false
+kuroko invite kuroko.toml agent-vm 100.64.0.10:7000 | sudo kuroko-client setup --tailscale
+```
+
+- `kuroko-client` は TUN も pf/nftables の規則も作りません。参加していない間や Tailscale が落ちている間も、通信は止まらず直接外へ出ます。client が持つ認証情報はダミーだけなので secret は漏れませんが、`[network]` の制御はその間効きません。
+- exit node を使える端末は、Tailscale の ACL で、参加している client に限ってください。exit node を使えれば、参加していない端末からも、許された宛先への中継と ssh の署名の依頼が proxy に届きます。
+- 判定の記録では、exit node を使う client はすべて `[tun]` の `client` の名前で出ます。どの client かは送信元の `100.x` で見分けます。
+- proxy のホストは Linux に限ります。macOS には一般ユーザーが開ける永続の TUN がありません。
+
 ## 設定
 
 ```toml
