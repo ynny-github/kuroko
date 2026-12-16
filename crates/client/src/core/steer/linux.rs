@@ -138,20 +138,28 @@ pub fn tun_ready(name: &str) -> Result<(), String> {
     // Replies come back through the TUN from addresses routed elsewhere; strict
     // reverse-path filtering would drop them.
     run("/usr/sbin/sysctl", &["-qw", &format!("net.ipv4.conf.{name}.rp_filter=0")])?;
-    point_resolved_at_proxy(name)
+    point_resolved(name, PEER)
 }
 
 /// systemd-resolved sends each query out through the link of its server, so with the
 /// servers on the physical link the kill switch would stop them: send every query to
-/// the proxy through the TUN instead, as macOS does. The setting goes with the TUN.
-fn point_resolved_at_proxy(tun: &str) -> Result<(), String> {
+/// the proxy through the TUN instead, as macOS does. The setting goes with the link.
+fn point_resolved(link: &str, server: &str) -> Result<(), String> {
     if !std::path::Path::new("/run/systemd/resolve").exists() {
         return Ok(()); // without resolved, lookups go out unbound and follow the routes
     }
-    run("/usr/bin/resolvectl", &["dns", tun, PEER])?;
-    run("/usr/bin/resolvectl", &["domain", tun, "~."])?;
-    run("/usr/bin/resolvectl", &["default-route", tun, "yes"]).map(|_| ())
+    run("/usr/bin/resolvectl", &["dns", link, server])?;
+    run("/usr/bin/resolvectl", &["domain", link, "~."])?;
+    run("/usr/bin/resolvectl", &["default-route", link, "yes"]).map(|_| ())
 }
+
+/// Without a TUN (ADR 0019), queries go to the proxy's DNS socket over the tailnet.
+/// tailscaled recreates its link when it restarts, so this is repeated on every connect.
+pub fn point_dns_for_tailscale(proxy_ip: &str) -> Result<(), String> {
+    point_resolved(TAILSCALE_LINK, proxy_ip)
+}
+
+const TAILSCALE_LINK: &str = "tailscale0";
 
 /// At setup. Name lookups are pointed at the proxy when the TUN comes up (`tun_ready`).
 pub fn prepare() -> Result<(), String> {
@@ -160,6 +168,7 @@ pub fn prepare() -> Result<(), String> {
 
 /// At uninstall: our table, rules and routes go.
 pub fn release() -> Result<(), String> {
+    let _ = run("/usr/bin/resolvectl", &["revert", TAILSCALE_LINK]);
     let _ = nft(&format!("table {TABLE}\ndelete table {TABLE}\n"));
     for family in ["-4", "-6"] {
         remove_rules(family);

@@ -18,14 +18,16 @@ use std::sync::Arc;
 
 const USAGE: &str = "usage:
   sudo kuroko-client setup [--yes]           install, then join with the invitation on stdin
+  sudo kuroko-client setup --tailscale       the same, on a host whose traffic a Tailscale exit node running the proxy carries; no TUN here
   sudo kuroko-client join                    join again, e.g. after a reboot, with the invitation on stdin
   sudo kuroko-client uninstall               remove everything setup installed
-  kuroko-client daemon                       started by the OS; not for direct use
+  kuroko-client daemon [--tailscale]         started by the OS; not for direct use
   kuroko-client ssh-connect <host> <port>    run by ssh (ProxyCommand); not for direct use
 
 The whole host's traffic goes through the proxy, your own included. Until the
 carrier has joined, it is blocked rather than let out directly. To confine an
-agent on a machine you use yourself, run it in a VM and set up kuroko-client there.";
+agent on a machine you use yourself, run it in a VM and set up kuroko-client there.
+With --tailscale, Tailscale carries the traffic and nothing is blocked while it is down (ADR 0019).";
 
 /// What earlier versions took; they now only explain what changed (ADR 0016).
 const GONE: &str = "--user and --all are gone: kuroko-client always steers the whole host (ADR 0016).
@@ -92,9 +94,11 @@ async fn run() -> Result<(), String> {
     if args.iter().any(|arg| matches!(*arg, "--user" | "--all")) {
         return Err(format!("{GONE}\n\n{USAGE}"));
     }
+    let carry = |flags: &[&str]| if flags.contains(&"--tailscale") { daemon::Carry::Tailscale } else { daemon::Carry::Tun };
     match args.split_first() {
-        Some((&"setup", [])) => daemon::setup(false, read_invitation, &features()).await,
-        Some((&"setup", ["--yes"])) => daemon::setup(true, read_invitation, &features()).await,
+        Some((&"setup", flags)) if flags.iter().all(|f| matches!(*f, "--yes" | "--tailscale")) => {
+            daemon::setup(flags.contains(&"--yes"), carry(flags), read_invitation, &features()).await
+        }
         Some((&"join", [])) => daemon::join(read_invitation()?, &features()).await,
         Some((&"uninstall", [])) => {
             daemon::uninstall(&features())?;
@@ -103,7 +107,7 @@ async fn run() -> Result<(), String> {
             }
             Ok(())
         }
-        Some((&"daemon", [])) => daemon::daemon(features()).await,
+        Some((&"daemon", flags)) if flags.iter().all(|f| *f == "--tailscale") => daemon::daemon(features(), carry(flags)).await,
         Some((&"ssh-connect", [host, port])) => {
             kuroko_client::features::ssh::connect::run(host, port.parse().map_err(|_| USAGE.to_string())?).await
         }

@@ -10,8 +10,9 @@ const PLIST: &str = "/Library/LaunchDaemons/kuroko.client.plist";
 const LOG: &str = "/var/log/kuroko-client.log";
 pub const LOG_HINT: &str = LOG;
 
-pub fn install() -> Result<(), String> {
-    fs::write(PLIST, plist()).map_err(|e| format!("{PLIST}: {e}"))?;
+/// `tailscale`: the carrier makes no TUN; a Tailscale exit node carries the traffic (ADR 0019).
+pub fn install(tailscale: bool) -> Result<(), String> {
+    fs::write(PLIST, plist(tailscale)).map_err(|e| format!("{PLIST}: {e}"))?;
     fs::set_permissions(PLIST, fs::Permissions::from_mode(0o644)).map_err(|e| format!("{PLIST}: {e}"))?;
     launchctl(&["bootstrap", "system", PLIST])
 }
@@ -22,7 +23,8 @@ pub fn remove() {
     let _ = fs::remove_file(PLIST);
 }
 
-fn plist() -> String {
+fn plist(tailscale: bool) -> String {
+    let flag = if tailscale { "<string>--tailscale</string>" } else { "" };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -30,7 +32,7 @@ fn plist() -> String {
 <dict>
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key>
-  <array><string>{BIN}</string><string>daemon</string></array>
+  <array><string>{BIN}</string><string>daemon</string>{flag}</array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>StandardErrorPath</key><string>{LOG}</string>
@@ -46,6 +48,12 @@ mod tests {
 
     #[test]
     fn plist_runs_the_installed_binary_as_a_daemon() {
-        assert!(plist().contains("<array><string>/usr/local/libexec/kuroko-client</string><string>daemon</string></array>"));
+        assert!(plist(false).contains("<array><string>/usr/local/libexec/kuroko-client</string><string>daemon</string></array>"));
+    }
+
+    #[test]
+    fn the_plist_passes_the_carry_mode() {
+        assert!(plist(true).contains("<string>daemon</string><string>--tailscale</string></array>"));
+        assert!(!plist(false).contains("--tailscale"));
     }
 }

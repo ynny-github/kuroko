@@ -100,7 +100,12 @@ pub fn tun_ready(name: &str) -> Result<(), String> {
 
 /// At setup. Name lookups go out from a shared system service; pointing it at the proxy steers them.
 pub fn prepare() -> Result<(), String> {
-    point_dns_at_proxy()
+    point_dns_at(RESOLVER)
+}
+
+/// Without a TUN (ADR 0019), queries go to the proxy's DNS socket over the tailnet.
+pub fn point_dns_for_tailscale(proxy_ip: &str) -> Result<(), String> {
+    point_dns_at(proxy_ip)
 }
 
 /// At uninstall: our rules go, and pf and name resolution are as they were.
@@ -128,7 +133,7 @@ fn network_services() -> Result<Vec<String>, String> {
 /// Sends the host's name resolution to the proxy. The previous servers are
 /// saved once, so a second setup does not save our own setting as the original.
 /// The setting overrides what DHCP hands out, and stays across reboots until uninstall.
-fn point_dns_at_proxy() -> Result<(), String> {
+fn point_dns_at(server: &str) -> Result<(), String> {
     let services = network_services()?;
     if !std::path::Path::new(SAVED_DNS).exists() {
         let mut saved = String::new();
@@ -140,7 +145,7 @@ fn point_dns_at_proxy() -> Result<(), String> {
         fs::write(SAVED_DNS, saved).map_err(|e| format!("{SAVED_DNS}: {e}"))?;
     }
     for service in &services {
-        run("/usr/sbin/networksetup", &["-setdnsservers", service, RESOLVER])?;
+        run("/usr/sbin/networksetup", &["-setdnsservers", service, server])?;
     }
     Ok(())
 }
