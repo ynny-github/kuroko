@@ -5,7 +5,7 @@ use crate::core::insert::Rule;
 use crate::core::router::{Client, Plugins};
 use crate::core::serve::Setup;
 use crate::core::state::State;
-use crate::features::{apps, http, join, network, service, ssh, upstream};
+use crate::features::{apps, dns, http, join, network, service, ssh, tun, upstream};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io;
@@ -42,6 +42,10 @@ pub struct Config {
     /// secrets: a dummy for a key belongs on its http rule.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// A TUN the host's routing fills, read as one client (ADR 0019).
+    pub tun: Option<tun::Config>,
+    /// Name resolution on a socket, answered as the TUN client (ADR 0019).
+    pub dns: Option<dns::Config>,
 }
 
 impl std::str::FromStr for Config {
@@ -120,6 +124,18 @@ pub async fn serve(listener: TcpListener, state: State, config: Config) -> io::R
     let (ca, ca_pem) = http::load_ca(&state)?;
     let rules = rules(&config, Some(ca))?;
     let network = rules.network;
+    if config.dns.is_some() && config.tun.is_none() {
+        return Err(io::Error::other("[dns] needs [tun]: its answers belong to the TUN's client"));
+    }
+    if let Some(tun) = &config.tun {
+        let client = Client::new(tun.client.clone(), network.for_client(), rules.plugins.clone());
+        let device = tun::open(&tun.device)?;
+        tokio::spawn(tun::carry(device, client.clone()));
+        if let Some(dns) = &config.dns {
+            let socket = tokio::net::UdpSocket::bind(dns.listen).await.map_err(|e| io::Error::other(format!("{}: {e}", dns.listen)))?;
+            tokio::spawn(dns::serve(socket, client, dns.clone()));
+        }
+    }
     let setup = Setup {
         acceptor,
         id: me.id,
@@ -161,6 +177,26 @@ mod tests {
         let c: Config = "[[upstream]]\nhosts = [\"*.internal.example\"]\nsocks5 = \"127.0.0.1:1080\"".parse().unwrap();
         assert_eq!(c.upstream[0].socks5, "127.0.0.1:1080".parse().unwrap());
         assert!("[[upstream]]\nhosts = [\"a.example\"]\nsocks5 = \"jump.example:1080\"".parse::<Config>().is_err(), "an IP and port");
+    }
+
+    #[test]
+    fn tun_and_dns_sections_parse() {
+        let c: Config = "[tun]\ndevice = \"kuroko0\"\nclient = \"tailnet\"\n[dns]\nlisten = \"100.64.0.1:53\"\npassthrough = [\"*.ts.net\"]".parse().unwrap();
+        assert_eq!(c.tun.as_ref().unwrap().client, "tailnet");
+        let dns = c.dns.unwrap();
+        assert_eq!(dns.upstream, "100.100.100.100:53".parse().unwrap(), "the default upstream");
+        assert!("[dns]\nlisten = \"100.64.0.1:53\"\nport = 53".parse::<Config>().is_err());
+    }
+
+    #[tokio::test]
+    async fn dns_needs_the_tun_client() {
+        let dir = std::env::temp_dir().join(format!("kuroko-app-{}", std::process::id()));
+        let state = State::open(&dir).unwrap();
+        let config: Config = "[dns]\nlisten = \"127.0.0.1:0\"".parse().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err = serve(listener, state, config).await.unwrap_err();
+        assert!(err.to_string().contains("[dns] needs [tun]"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
