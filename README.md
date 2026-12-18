@@ -133,6 +133,7 @@ client のホストで TUN を作らず、Tailscale に proxy まで運ばせる
 proxy のホストでは、root が一度だけ次を用意します。kuroko は TUN を作らず、経路にも触りません。再起動後も保つには、systemd の unit などに置いてください。
 
 ```sh
+sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1   # exit node の転送に要る
 ip tuntap add mode tun user kuroko name kuroko0 && ip link set kuroko0 up   # `kuroko` は proxy を動かすユーザー名に置き換える
 ip rule add iif tailscale0 lookup 209 && ip -6 rule add iif tailscale0 lookup 209
 ip route add default dev kuroko0 table 209 && ip -6 route add default dev kuroko0 table 209
@@ -166,6 +167,8 @@ tailscale up --exit-node=<proxy のホスト名> --accept-dns=false
 kuroko invite kuroko.toml agent-vm 100.64.0.10:7000 | sudo kuroko-client setup --tailscale
 ```
 
+- 名前解決の向け先は、macOS ではすべてのネットワークサービスの DNS サーバー、Linux(systemd-resolved)では `/etc/systemd/resolved.conf.d/kuroko-client.conf` で proxy に向けます。tailscale0 のリンクの設定にしないのは、`--accept-dns=false` でも `tailscale set` のたびに tailscaled がそれを消すためです。向けるのは proxy とつながっている間だけで、切れている間、再起動の直後、`uninstall` の後はホストの元の設定に戻ります(tailscaled が control server の名前を引けなくなるため)。戻っている間の通信は本物の IP で proxy に届き、`allow` の IP の範囲以外は拒否されます。
+- exit node の UDP 41641 番を外から届くように開けてください。client がどんな NAT の裏にいても直結になります。DERP の中継を通ると、proxy の userspace の TCP が一度に送る packet を exit node の tailscaled が捨て、取得が数 KB/s まで落ちます。
 - `kuroko-client` は TUN も pf/nftables の規則も作りません。参加していない間や Tailscale が落ちている間も、通信は止まらず直接外へ出ます。client が持つ認証情報はダミーだけなので secret は漏れませんが、`[network]` の制御はその間効きません。
 - exit node を使える端末は、Tailscale の ACL で、参加している client に限ってください。exit node を使えれば、参加していない端末からも、許された宛先への中継と ssh の署名の依頼が proxy に届きます。
 - 判定の記録では、exit node を使う client はすべて `[tun]` の `client` の名前で出ます。どの client かは送信元の `100.x` で見分けます。

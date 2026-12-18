@@ -153,13 +153,42 @@ fn point_resolved(link: &str, server: &str) -> Result<(), String> {
     run("/usr/bin/resolvectl", &["default-route", link, "yes"]).map(|_| ())
 }
 
-/// Without a TUN (ADR 0019), queries go to the proxy's DNS socket over the tailnet.
-/// tailscaled recreates its link when it restarts, so this is repeated on every connect.
+/// Without a TUN (ADR 0019), queries go to the proxy's DNS socket over the tailnet. The
+/// setting is resolved's global one, not tailscale0's: tailscaled clears that link's
+/// settings on every `tailscale set`, even with `--accept-dns=false` (seen on 1.106).
+/// Restarting resolved is needed only when the file changes.
 pub fn point_dns_for_tailscale(proxy_ip: &str) -> Result<(), String> {
-    point_resolved(TAILSCALE_LINK, proxy_ip)
+    if !std::path::Path::new("/run/systemd/resolve").exists() {
+        return Ok(());
+    }
+    let wanted = resolved_drop_in(proxy_ip);
+    if std::fs::read_to_string(RESOLVED_DROP_IN).ok().as_deref() == Some(wanted.as_str()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(std::path::Path::new(RESOLVED_DROP_IN).parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(RESOLVED_DROP_IN, wanted).map_err(|e| format!("{RESOLVED_DROP_IN}: {e}"))?;
+    restart_resolved()
 }
 
-const TAILSCALE_LINK: &str = "tailscale0";
+const RESOLVED_DROP_IN: &str = "/etc/systemd/resolved.conf.d/kuroko-client.conf";
+
+/// Back to the host's own resolver. While the proxy is out of reach, lookups must not
+/// go to it: tailscaled itself resolves its control server through the host's resolver,
+/// and would never come back up after a reboot with the proxy's tailnet address there.
+pub fn unpoint_dns_for_tailscale() -> Result<(), String> {
+    if std::fs::remove_file(RESOLVED_DROP_IN).is_ok() {
+        return restart_resolved();
+    }
+    Ok(())
+}
+
+fn resolved_drop_in(proxy_ip: &str) -> String {
+    format!("# kuroko-client (ADR 0019): every lookup goes to the proxy's DNS socket.\n[Resolve]\nDNS={proxy_ip}\nDomains=~.\n")
+}
+
+fn restart_resolved() -> Result<(), String> {
+    run("/usr/bin/systemctl", &["restart", "systemd-resolved"]).map(|_| ())
+}
 
 /// At setup. Name lookups are pointed at the proxy when the TUN comes up (`tun_ready`).
 pub fn prepare() -> Result<(), String> {
@@ -168,7 +197,7 @@ pub fn prepare() -> Result<(), String> {
 
 /// At uninstall: our table, rules and routes go.
 pub fn release() -> Result<(), String> {
-    let _ = run("/usr/bin/resolvectl", &["revert", TAILSCALE_LINK]);
+    let _ = unpoint_dns_for_tailscale();
     let _ = nft(&format!("table {TABLE}\ndelete table {TABLE}\n"));
     for family in ["-4", "-6"] {
         remove_rules(family);
@@ -184,6 +213,12 @@ mod tests {
     fn chain<'a>(r: &'a str, name: &str) -> &'a str {
         let start = r.find(&format!("chain {name} {{")).unwrap_or_else(|| panic!("no {name}: {r}"));
         &r[start..start + r[start..].find("\n}").unwrap()]
+    }
+
+    #[test]
+    fn the_resolved_drop_in_sends_every_name_to_the_proxy() {
+        let d = resolved_drop_in("100.64.0.10");
+        assert!(d.contains("\n[Resolve]\nDNS=100.64.0.10\nDomains=~.\n"), "{d}");
     }
 
     #[test]

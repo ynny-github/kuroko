@@ -1,6 +1,6 @@
 # Tailscale の exit node が運んだ通信を、proxy が TUN から受ける
 
-状態: 実装済み。実機での確認(README の手順)は未了。
+状態: 実装済み。2026-12-17 に Ubuntu 26.04 と Tailscale 1.106.6 の exit node と、Ubuntu 24.04 の client(VM)で、参加、CA、仮の IP と MagicDNS の名前解決、exit node 越しの HTTP と HTTPS の中継(IPv4、IPv6)、送信元 `100.x` の保存、IP 直指定の拒否、`revoke` 後に resolver が戻って本物の IP への通信が拒否されることを確認した。直結の経路では 5 MB の取得が約 20 MB/s だった。client の Claude Code は、ダミーのトークンのまま proxy の挿入で動いた。
 
 client が proxy に届く経路は、これまで client のホストの TUN と carrier の TLS だった。別の場所にある client を Tailscale 越しに proxy へ届けたいが、`kuroko-client` の流し分けは同じホストの tailscaled の通信も TUN に入れるので、carrier が proxy に届く道(Tailscale)と、Tailscale が外に出る道(carrier)が互いに依存して、どちらも立ち上がらない。そこで、packet を運ぶ役だけを Tailscale に渡す形を足す。proxy のホストを Tailscale の exit node にし、client(エージェントのホスト)の全通信を exit node に運ばせ、exit node に届いた転送の packet を、proxy が TUN から直接読む。それ以外(参加、CA の信頼、ダミーの環境変数、ssh の署名、宛先の判定、secret の挿入、名前解決の答え)は、今までどおり kuroko が行う。
 
@@ -63,8 +63,11 @@ client では、Tailscale を入れて exit node を選び、`tailscale up --acc
 - tailnet の名前への通信は kuroko を通らず、Tailscale の経路で直接つながる。`[network]` の判定は tailnet の中には及ばない。
 - exit node を使う client の通信はすべて 1 つの TUN の client に入り、smoltcp の stack 1 つで処理される。ソフトウェアの暗号しかない機械(Raspberry Pi 4 など)では、1 コアの速さが全 client の上限になる。
 - proxy のホストは Linux に限る。root の準備は再起動後も保つこと。`iif` の規則が消えると packet は通常の経路で外へ出るが、`forward` の drop があるので、素通しにはならず止まる。
-- `--snat-subnet-routes=false` が exit node の通信にも効くことを Tailscale は不具合として扱っている(issue #18725)。効かなくなったら、`tailscale0` から入る packet を conntrack の対象外(`notrack`)にして MASQUERADE を避ける。
+- `--snat-subnet-routes=false` が exit node の通信にも効くことを Tailscale は不具合として扱っている(issue #18725)。効かなくなったら、`tailscale0` から入る packet を conntrack の対象外(`notrack`)にして MASQUERADE を避ける。1.106.6 では、この flag で MASQUERADE の規則が消えることを確認した。
 - 判定の記録は、exit node を使う全 client が TUN の client の名前で出る。どの client かは送信元の `100.x` で追う。
 - MagicDNS は client の `--accept-dns=false` と kuroko の `passthrough` で保つ。proxy のホストでは tailscaled に DNS を任せたままでよく、ループしない。
-- IPv6 も同じ経路で扱う(`ip -6 rule`、経路表 209 の `::/0`)。Tailscale の `--stateful-filtering` が TUN から戻る返事を落とさないかは、実装のときに実機で確かめる。
+- client(Linux)の resolver は、tailscale0 のリンクではなく systemd-resolved の global の設定(`resolved.conf.d` の drop-in)で向ける。`--accept-dns=false` でも、`tailscale set` のたびに tailscaled はそのリンクの DNS 設定を消すので(1.106.6 で確認)、リンクの設定だと戻すまでの間、物理のリンクの resolver に本物の IP を聞きに行き、その答えが cache に残って proxy に拒否され続ける。
+- resolver を proxy に向けるのは、`kuroko-client` が proxy とつながっている間だけである。daemon の起動と停止、接続が切れたとき(proxy の再起動、Tailscale の停止、`revoke`)に元へ戻し、つながり直したときに向け直す。向けたままだと、tailscaled 自身が control server の名前を host の resolver で引くため、再起動の後に tailnet の中の proxy へ聞きに行って登録が終わらず、Tailscale が二度と上がらない(実機で確認)。つながっていない間は本物の IP への通信が exit node 経由で proxy に届き、`allow` の IP の範囲以外は拒否される。
+- proxy の userspace の TCP(smoltcp)には輻輳制御がなく、window ぶんを一度に送る。client と exit node が DERP の中継でつながっていると、exit node の tailscaled が中継の queue からあふれた packet を捨て(`magicsock_send_derp_dropped`)、取得が数 KB/s まで落ちた。直結なら約 20 MB/s 出る。exit node の UDP 41641 を開ければ、client が symmetric NAT の裏でも直結になった(2026-12-19、Lima の user-mode network で確認)。中継でも出るようにするには、netstack-smoltcp に輻輳制御(smoltcp の cubic)を入れる必要がある。
+- IPv6 も同じ経路で扱う(`ip -6 rule`、経路表 209 の `::/0`)。Tailscale の `--stateful-filtering` は 1.106.6 では既定で off だった。on にしたときの返事の扱いは未確認。
 - `kuroko-client` の TUN なしの選択肢は、client の `setup` の 1 つの flag として足し、feature(`env`、`http`、`ssh`)には手を入れない。

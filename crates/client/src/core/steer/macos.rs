@@ -108,6 +108,11 @@ pub fn point_dns_for_tailscale(proxy_ip: &str) -> Result<(), String> {
     point_dns_at(proxy_ip)
 }
 
+/// Back to the host's own resolver, for while the proxy is out of reach (ADR 0019).
+pub fn unpoint_dns_for_tailscale() -> Result<(), String> {
+    restore_dns()
+}
+
 /// At uninstall: our rules go, and pf and name resolution are as they were.
 pub fn release() -> Result<(), String> {
     // Best effort: with --tailscale the anchor was never filled, and name resolution

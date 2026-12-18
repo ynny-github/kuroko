@@ -74,6 +74,11 @@ pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
         }
     };
 
+    if tunnel.is_none() {
+        // Until joined, and whenever the proxy is out of reach, the host resolves names
+        // itself: tailscaled needs that to come up (its control server is a name).
+        unpoint_dns(true);
+    }
     let _ = fs::remove_file(SOCKET);
     let listener = UnixListener::bind(SOCKET).map_err(|e| format!("{SOCKET}: {e}"))?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o600)).map_err(|e| format!("{SOCKET}: {e}"))?;
@@ -93,6 +98,7 @@ pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
                 if let Some(t) = &tunnel {
                     let _ = t.pf.set(None, None);
                 }
+                unpoint_dns(tunnel.is_none());
                 features.iter().for_each(|feature| feature.stop());
                 let _ = fs::remove_file(SOCKET);
                 return Ok(());
@@ -178,6 +184,7 @@ async fn start(invitation: Invitation, features: &Features, tunnel: Option<&Tunn
                     }
                 };
                 eprintln!("kuroko-client: connection to the proxy lost: {lost}");
+                unpoint_dns(carried.is_none());
                 wait = Duration::from_secs(1);
             }
             tokio::time::sleep(wait).await;
@@ -204,6 +211,13 @@ async fn start(invitation: Invitation, features: &Features, tunnel: Option<&Tunn
         }
     });
     Ok((handle, joined))
+}
+
+/// Without a TUN, name resolution goes back to the host's own while the proxy is out of reach.
+fn unpoint_dns(tailscale: bool) {
+    if tailscale && let Err(e) = os::unpoint_dns_for_tailscale() {
+        eprintln!("kuroko-client: could not restore the host's name resolution: {e}");
+    }
 }
 
 /// After each connection: the features get the environment, and without a TUN the
