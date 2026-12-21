@@ -52,7 +52,7 @@ mod tests {
         if std::process::Command::new("id").arg("-u").output().is_ok_and(|o| o.stdout == b"0\n") {
             return; // root could create it
         }
-        let err = open("kuroko-none0").unwrap_err();
+        let Err(err) = open("kuroko-none0") else { panic!("opened a device that should not exist") };
         assert!(err.to_string().starts_with("kuroko-none0: "), "{err}");
     }
 }

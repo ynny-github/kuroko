@@ -18,11 +18,12 @@ use macos as service;
 
 use crate::core::carrier::carry;
 use crate::core::feature::{Feature, Features, connected};
-use crate::core::join::{JoinError, Joined, connect};
+use crate::core::join::{JoinError, Joined, Requested, connect, request};
 use crate::core::steer::{ADDRESS, PEER};
 use futures::{SinkExt, StreamExt};
 use kuroko_shared::join::identity::Identity;
-use kuroko_shared::join::{Hello, Invitation};
+use kuroko_shared::join::{Hello, Invitation, Location};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
@@ -32,11 +33,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub const BIN: &str = "/usr/local/libexec/kuroko-client";
 /// Only root can open it, so only root can hand the carrier an invitation.
 const SOCKET: &str = "/var/run/kuroko-client.sock";
+/// The proxy this host asks to join and the name it asks for, kept across reboots
+/// so the carrier asks by itself at start. Public information: no key, no secret.
+pub const SAVED: &str = "/etc/kuroko/proxy.toml";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 type TunFramed = tokio_util::codec::Framed<tun::AsyncDevice, tun::TunPacketCodec>;
@@ -51,6 +56,79 @@ pub enum Carry {
     Tailscale,
 }
 
+/// How the carrier gets in, the first time and after it is turned away.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Entry {
+    /// Once with the invitation, then with the key alone. Turned away later (revoked,
+    /// replaced, expired): stop, and block until someone brings a new invitation.
+    Invitation(Invitation),
+    /// Ask under this name, show the proxy's code, and wait for someone at the proxy
+    /// to approve; then the key alone. Turned away later: ask again, with a new key.
+    Request { location: Location, name: String },
+}
+
+impl Entry {
+    fn location(&self) -> Location {
+        match self {
+            Entry::Invitation(invitation) => invitation.location(),
+            Entry::Request { location, .. } => location.clone(),
+        }
+    }
+}
+
+/// What the session is doing, for the daemon's log and for whoever asks at the socket.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Connecting,
+    /// Parked at the proxy; the person reads this code here and approves there.
+    Pending(String),
+    Joined { name: String, ca_pem: String },
+    /// Not in now, trying again by itself.
+    Retrying(String),
+    /// Not in, and done trying: the invitation did not work.
+    Failed(String),
+}
+
+/// The saved form of `Entry::Request`.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Saved {
+    proxy: String,
+    name: String,
+}
+
+impl Saved {
+    fn parse(text: &str) -> Result<Entry, String> {
+        let saved: Saved = toml::from_str(text).map_err(|e| e.to_string())?;
+        let location: Location = saved.proxy.parse()?;
+        kuroko_shared::join::check_name(&saved.name).map_err(|e| e.to_string())?;
+        Ok(Entry::Request { location, name: saved.name })
+    }
+
+    fn render(location: &Location, name: &str) -> String {
+        let saved = Saved { proxy: location.to_string(), name: name.to_string() };
+        format!("# Written by kuroko-client: the proxy this host asks to join, and the name it asks for.\n{}", toml::to_string(&saved).expect("two strings"))
+    }
+}
+
+/// The saved request, if there is one. A file others can write is refused: it could
+/// point the host at a proxy of theirs.
+pub fn saved() -> Result<Option<Entry>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match fs::metadata(SAVED) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{SAVED}: {e}")),
+    };
+    crate::core::os::root_only(SAVED, meta.uid(), meta.mode())?;
+    Saved::parse(&fs::read_to_string(SAVED).map_err(|e| format!("{SAVED}: {e}"))?).map(Some).map_err(|e| format!("{SAVED}: {e}"))
+}
+
+fn save(location: &Location, name: &str) -> Result<(), String> {
+    fs::create_dir_all("/etc/kuroko").map_err(|e| format!("/etc/kuroko: {e}"))?;
+    fs::write(SAVED, Saved::render(location, name)).map_err(|e| format!("{SAVED}: {e}"))
+}
+
 /// What `Carry::Tun` holds while the daemon runs.
 struct Tunnel {
     pf: Arc<os::Steering>,
@@ -58,8 +136,16 @@ struct Tunnel {
     name: String,
 }
 
-/// The resident carrier: waits for invitations on the socket and keeps one session
-/// with the proxy. With `Carry::Tun` it also holds the TUN and steers into it.
+/// The one session with the proxy, and what it is doing.
+struct Session {
+    entry: Entry,
+    task: JoinHandle<()>,
+    status: watch::Receiver<Status>,
+}
+
+/// The resident carrier: keeps one session with the proxy, started from the saved
+/// request at boot or from what comes in on the socket. With `Carry::Tun` it also
+/// holds the TUN and steers into it.
 pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
     let tunnel = match carry {
         Carry::Tailscale => None,
@@ -90,8 +176,17 @@ pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
         feature.start()?;
     }
 
+    // After a reboot, nobody has to come here: the carrier asks, and the person approves at the proxy.
+    let mut session: Option<Session> = match saved() {
+        Ok(Some(entry)) => start(entry, &features, tunnel.as_ref()).ok(),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("kuroko-client: {e}; not asking the proxy by itself");
+            None
+        }
+    };
+
     let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let mut session: Option<JoinHandle<()>> = None;
     loop {
         tokio::select! {
             _ = stop.recv() => {
@@ -108,74 +203,138 @@ pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
                 let (read, mut write) = conn.into_split();
                 let mut line = String::new();
                 let _ = BufReader::new(read).read_line(&mut line).await;
-                let reply = match line.parse::<Invitation>() {
-                    Err(e) => format!("error {e}"),
-                    Ok(invitation) => {
-                        // A new invitation replaces whatever session there was.
-                        if let Some(old) = session.take() {
-                            old.abort();
-                            let _ = old.await;
-                        }
-                        match start(invitation, &features, tunnel.as_ref()).await {
-                            Ok((handle, joined)) => {
-                                session = Some(handle);
-                                // The CA follows on the next lines, for `join` to trust.
-                                format!("ok joined as {}\n{}", joined.name, joined.ca_pem.trim_end())
+                let wanted = match line.trim() {
+                    "request" => saved().and_then(|found| found.ok_or_else(|| format!("nothing is saved in {SAVED}; run kuroko-client request <client> <location> first"))),
+                    text => text.parse::<Invitation>().map(Entry::Invitation),
+                };
+                match wanted {
+                    Err(e) => {
+                        let _ = write.write_all(format!("error {e}\n").as_bytes()).await;
+                    }
+                    Ok(entry) => {
+                        // A new invitation, or a changed request, replaces whatever session there was;
+                        // the same request still under way is followed, not started again.
+                        let same = session.as_ref().is_some_and(|s| s.entry == entry && !s.task.is_finished());
+                        if !same || matches!(entry, Entry::Invitation(_)) {
+                            if let Some(old) = session.take() {
+                                old.task.abort();
+                                let _ = old.task.await;
                             }
-                            Err(e) => format!("error {e}"),
+                            session = match start(entry, &features, tunnel.as_ref()) {
+                                Ok(started) => Some(started),
+                                Err(e) => {
+                                    let _ = write.write_all(format!("error {e}\n").as_bytes()).await;
+                                    continue;
+                                }
+                            };
+                        }
+                        match &session {
+                            Some(s) => {
+                                let mut status = s.status.clone();
+                                tokio::spawn(async move { follow(&mut status, &mut write).await });
+                            }
+                            None => {
+                                let _ = write.write_all(b"error could not start a session; see the log\n").await;
+                            }
                         }
                     }
-                };
-                let _ = write.write_all(format!("{reply}\n").as_bytes()).await;
+                }
             }
         }
     }
 }
 
-/// Joins with the invitation, then hands the connection to a session task.
-async fn start(invitation: Invitation, features: &Features, tunnel: Option<&Tunnel>) -> Result<(JoinHandle<()>, Joined), String> {
+/// Reports a session's progress on the socket, as lines, until it is in or has given up.
+async fn follow(status: &mut watch::Receiver<Status>, write: &mut tokio::net::unix::OwnedWriteHalf) {
+    loop {
+        // Copied out, so the lock on the status is not held across the write.
+        let (line, done) = match &*status.borrow_and_update() {
+            Status::Connecting => (None, false),
+            Status::Pending(code) => (Some(format!("pending {code}\n")), false),
+            Status::Retrying(reason) => (Some(format!("note {reason}\n")), false),
+            // The CA follows on the next lines, for `join` to trust.
+            Status::Joined { name, ca_pem } => (Some(format!("ok joined as {name}\n{}\n", ca_pem.trim_end())), true),
+            Status::Failed(reason) => (Some(format!("error {reason}\n")), true),
+        };
+        if let Some(line) = line
+            && write.write_all(line.as_bytes()).await.is_err()
+        {
+            return;
+        }
+        if done {
+            return;
+        }
+        if status.changed().await.is_err() {
+            let _ = write.write_all(b"error the session ended\n").await;
+            return;
+        }
+    }
+}
+
+/// Checks the proxy's address, lets the carrier reach it, and starts the session.
+fn start(entry: Entry, features: &Features, tunnel: Option<&Tunnel>) -> Result<Session, String> {
     // shortcut: the proxy must be an IP, since name lookups are blocked until joined; resolve it first if names are wanted
-    let proxy: SocketAddr = invitation.address.parse().map_err(|_| "the invitation's address must be an IP and port")?;
+    let proxy: SocketAddr = entry.location().address.parse().map_err(|_| "the proxy's address must be an IP and port".to_string())?;
     if proxy.ip().is_loopback() {
         return Err("kuroko-client cannot be used on the proxy's own host: the proxy's traffic would loop back into it".into());
     }
     if let Some(t) = tunnel {
         t.pf.set(None, Some(proxy))?;
     }
-    let me = Identity::generate();
-    let (stream, joined) = match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Join(&invitation.secret)).await {
-        Ok(joined) => joined,
-        Err(e) => {
-            if let Some(t) = tunnel {
-                t.pf.set(None, None)?;
-            }
-            return Err(e.to_string());
-        }
-    };
-    if let Some(t) = tunnel {
-        t.pf.set(Some(&t.name), Some(proxy))?;
-    }
+    let (sender, status) = watch::channel(Status::Connecting);
+    let carried = tunnel.map(|t| (t.pf.clone(), t.tun.clone(), t.name.clone()));
+    let task = tokio::spawn(session(entry.clone(), features.clone(), carried, proxy, sender));
+    Ok(Session { entry, task, status })
+}
+
+/// Gets in, carries until the connection is lost, gets back in; for as long as the
+/// entry allows.
+async fn session(entry: Entry, features: Features, carried: Option<(Arc<os::Steering>, Arc<tokio::sync::Mutex<TunFramed>>, String)>, proxy: SocketAddr, status: watch::Sender<Status>) {
+    let tailscale = carried.is_none();
     let proxy_ip = proxy.ip().to_string();
-    let carried = tunnel.map(|t| (t.pf.clone(), t.tun.clone()));
-    after_connect(features, &joined, carried.is_none(), &proxy_ip);
-    let features = features.clone();
-    let handle = tokio::spawn(async move {
-        let mut guard = match &carried {
-            Some((_, tun)) => Some(tun.lock().await),
-            None => None,
+    let location = entry.location();
+    let mut guard = match &carried {
+        Some((_, tun, _)) => Some(tun.lock().await),
+        None => None,
+    };
+    let mut me = Identity::generate();
+    let mut member = false;
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let got = match (&entry, member) {
+            (_, true) => connect(&location.address, &location.proxy_id, &me, Hello::Resume).await,
+            (Entry::Invitation(invitation), false) => connect(&location.address, &location.proxy_id, &me, Hello::Join(&invitation.secret)).await,
+            (Entry::Request { name, .. }, false) => match request(&location.address, &location.proxy_id, &me, name).await {
+                Ok(Requested::In(stream, joined)) => Ok((stream, joined)),
+                Ok(Requested::Pending(waiting)) => {
+                    eprintln!("kuroko-client: asked to join as {name}; on the proxy's host, run: kuroko approve <config.toml> {}", waiting.code);
+                    let _ = status.send(Status::Pending(waiting.code.clone()));
+                    wait = Duration::from_secs(1);
+                    waiting.decided().await
+                }
+                Err(e) => Err(e),
+            },
         };
-        let mut stream = Some(stream);
-        let mut wait = Duration::from_secs(1);
-        loop {
-            if let Some(live) = stream.take() {
+        match got {
+            Ok((stream, joined)) => {
+                if let Some((pf, _, tun)) = &carried
+                    && let Err(e) = pf.set(Some(tun), Some(proxy))
+                {
+                    eprintln!("kuroko-client: could not steer into the TUN: {e}");
+                }
+                eprintln!("kuroko-client: {} as {}", if member { "reconnected" } else { "joined" }, joined.name);
+                member = true;
+                wait = Duration::from_secs(1);
+                let _ = status.send(Status::Joined { name: joined.name.clone(), ca_pem: joined.ca_pem.clone() });
+                after_connect(&features, &joined, tailscale, &proxy_ip);
                 let lost = match guard.as_mut() {
                     Some(tun) => {
                         let (mut to_tun, mut from_tun) = (&mut **tun).split();
-                        carry(live, &mut to_tun, &mut from_tun).await
+                        carry(stream, &mut to_tun, &mut from_tun).await
                     }
                     None => {
                         let ip = proxy_ip.clone();
-                        idle(live, KEEP_DNS, || {
+                        idle(stream, KEEP_DNS, || {
                             if let Err(e) = os::point_dns_for_tailscale(&ip) {
                                 eprintln!("kuroko-client: could not point name resolution at the proxy: {e}");
                             }
@@ -184,33 +343,49 @@ async fn start(invitation: Invitation, features: &Features, tunnel: Option<&Tunn
                     }
                 };
                 eprintln!("kuroko-client: connection to the proxy lost: {lost}");
-                unpoint_dns(carried.is_none());
-                wait = Duration::from_secs(1);
+                unpoint_dns(tailscale);
+                let _ = status.send(Status::Retrying(format!("connection lost: {lost}")));
             }
-            tokio::time::sleep(wait).await;
-            wait = (wait * 2).min(RETRY_MAX);
-            match connect(&invitation.address, &invitation.proxy_id, &me, Hello::Resume).await {
-                Ok((live, joined)) => {
-                    eprintln!("kuroko-client: reconnected");
-                    after_connect(&features, &joined, carried.is_none(), &proxy_ip);
-                    stream = Some(live);
-                }
-                Err(JoinError::Refused(reason)) => match &carried {
-                    Some((pf, _)) => {
+            Err(JoinError::Refused(reason)) => match &entry {
+                Entry::Invitation(_) => {
+                    if let Some((pf, _, _)) = &carried {
                         eprintln!("kuroko-client: the proxy refused: {reason}; blocking until invited again");
                         let _ = pf.set(None, None);
-                        return;
-                    }
-                    None => {
+                    } else {
                         eprintln!("kuroko-client: the proxy refused: {reason}; waiting for a new invitation");
-                        return;
                     }
-                },
-                Err(e) => eprintln!("kuroko-client: reconnecting in {}s: {e}", wait.as_secs()),
+                    let _ = status.send(Status::Failed(reason));
+                    return;
+                }
+                Entry::Request { .. } => {
+                    // Not a member (any more): ask again, as a new key, the way a reboot would.
+                    if member {
+                        if let Some((pf, _, _)) = &carried {
+                            let _ = pf.set(None, Some(proxy));
+                        }
+                        me = Identity::generate();
+                        member = false;
+                    }
+                    eprintln!("kuroko-client: the proxy refused: {reason}; asking again in {}s", wait.as_secs());
+                    let _ = status.send(Status::Retrying(format!("the proxy refused: {reason}")));
+                }
+            },
+            // The first try with an invitation is the person's: they see the error and decide.
+            Err(e) if !member && matches!(entry, Entry::Invitation(_)) => {
+                if let Some((pf, _, _)) = &carried {
+                    let _ = pf.set(None, None);
+                }
+                let _ = status.send(Status::Failed(e.to_string()));
+                return;
+            }
+            Err(e) => {
+                eprintln!("kuroko-client: trying again in {}s: {e}", wait.as_secs());
+                let _ = status.send(Status::Retrying(e.to_string()));
             }
         }
-    });
-    Ok((handle, joined))
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(RETRY_MAX);
+    }
 }
 
 /// Without a TUN, name resolution goes back to the host's own while the proxy is out of reach.
@@ -255,22 +430,52 @@ const KEEP_DNS: Duration = Duration::from_secs(30);
 
 /// Hands an invitation to the running carrier and reports what happened.
 pub async fn join(invitation: Invitation, features: &[Arc<dyn Feature>]) -> Result<(), String> {
+    ask(&invitation.to_string(), features).await
+}
+
+/// Has the running carrier ask the proxy to let this host in, as saved by `setup` or
+/// `request <client> <location>`, shows the code to approve, and waits for the decision.
+pub async fn request_entry(entry: Option<(String, Location)>, features: &[Arc<dyn Feature>]) -> Result<(), String> {
+    if !is_root() {
+        return Err("request needs root: run it with sudo".into());
+    }
+    if let Some((name, location)) = entry {
+        kuroko_shared::join::check_name(&name).map_err(|e| e.to_string())?;
+        save(&location, &name)?;
+    }
+    ask("request", features).await
+}
+
+/// One line to the carrier, then its report: notes and codes while it tries, and the outcome.
+async fn ask(line: &str, features: &[Arc<dyn Feature>]) -> Result<(), String> {
     let conn = UnixStream::connect(SOCKET).await.map_err(|e| format!("{SOCKET}: {e} (is kuroko-client set up, and are you root?)"))?;
     let (read, mut write) = conn.into_split();
-    write.write_all(format!("{invitation}\n").as_bytes()).await.map_err(|e| e.to_string())?;
-    let mut reply = String::new();
-    tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(read), &mut reply).await.map_err(|e| e.to_string())?;
-    let (status, ca_pem) = reply.split_once('\n').unwrap_or((&reply, ""));
-    match status.trim().split_once(' ') {
-        Some(("ok", message)) => {
-            eprintln!("{message}");
-            // Here, not in the daemon: macOS may ask the person at the terminal to approve.
-            let name = message.trim_start_matches("joined as ").to_string();
-            let joined = Joined { name, ca_pem: ca_pem.to_string(), env: Vec::new(), rejected_env: Vec::new() };
-            features.iter().try_for_each(|feature| feature.joined_here(&joined))
+    write.write_all(format!("{line}\n").as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut lines = BufReader::new(read).lines();
+    loop {
+        let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? else {
+            return Err(format!("no answer from kuroko-client; see {}", service::LOG_HINT));
+        };
+        match line.trim().split_once(' ') {
+            Some(("pending", code)) => {
+                eprintln!("waiting for approval. On the proxy's host, run:\n\n  kuroko approve <config.toml> {code}\n");
+            }
+            Some(("note", text)) => eprintln!("kuroko-client: {text}"),
+            Some(("ok", message)) => {
+                eprintln!("{message}");
+                let mut ca_pem = String::new();
+                while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                    ca_pem.push_str(&line);
+                    ca_pem.push('\n');
+                }
+                // Here, not in the daemon: macOS may ask the person at the terminal to approve.
+                let name = message.trim_start_matches("joined as ").to_string();
+                let joined = Joined { name, ca_pem, env: Vec::new(), rejected_env: Vec::new() };
+                return features.iter().try_for_each(|feature| feature.joined_here(&joined));
+            }
+            Some(("error", reason)) => return Err(reason.to_string()),
+            _ => return Err(format!("unexpected answer from kuroko-client: {line}")),
         }
-        Some(("error", reason)) => Err(reason.to_string()),
-        _ => Err(format!("no answer from kuroko-client; see {}", service::LOG_HINT)),
     }
 }
 
@@ -287,8 +492,8 @@ fn confirm(question: &str) -> bool {
     matches!(answer.trim(), "y" | "Y" | "yes")
 }
 
-/// `invitation` reads it when it is needed, after the checks and the confirmation.
-pub async fn setup(yes: bool, carry: Carry, invitation: impl FnOnce() -> Result<Invitation, String>, features: &[Arc<dyn Feature>]) -> Result<(), String> {
+/// `entry` reads it when it is needed, after the checks and the confirmation.
+pub async fn setup(yes: bool, carry: Carry, entry: impl FnOnce() -> Result<Entry, String>, features: &[Arc<dyn Feature>]) -> Result<(), String> {
     if !is_root() {
         return Err("setup needs root: run it with sudo".into());
     }
@@ -306,7 +511,7 @@ pub async fn setup(yes: bool, carry: Carry, invitation: impl FnOnce() -> Result<
     if !yes && !confirm("continue?") {
         return Err("cancelled; pass --yes to skip this question".into());
     }
-    let invitation = invitation()?;
+    let entry = entry()?;
 
     service::remove();
     if carry == Carry::Tun {
@@ -316,11 +521,21 @@ pub async fn setup(yes: bool, carry: Carry, invitation: impl FnOnce() -> Result<
     fs::create_dir_all("/usr/local/libexec").map_err(|e| e.to_string())?;
     fs::copy(&me, BIN).map_err(|e| format!("{BIN}: {e}"))?;
     fs::set_permissions(BIN, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{BIN}: {e}"))?;
+    // Saved before the carrier starts, so it asks by itself, now and after every reboot.
+    match &entry {
+        Entry::Request { location, name } => save(location, name)?,
+        Entry::Invitation(_) => {
+            let _ = fs::remove_file(SAVED);
+        }
+    }
     service::install(carry == Carry::Tailscale)?;
 
     for _ in 0..50 {
         if UnixStream::connect(SOCKET).await.is_ok() {
-            return join(invitation, features).await;
+            return match entry {
+                Entry::Invitation(invitation) => join(invitation, features).await,
+                Entry::Request { .. } => ask("request", features).await,
+            };
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -334,7 +549,7 @@ pub fn uninstall(features: &[Arc<dyn Feature>]) -> Result<(), String> {
     service::remove();
     os::release()?;
     features.iter().for_each(|feature| feature.uninstall());
-    for path in [BIN, SOCKET] {
+    for path in [BIN, SOCKET, SAVED] {
         let _ = fs::remove_file(path);
     }
     eprintln!("removed kuroko-client; the host's traffic now goes out directly");
@@ -367,5 +582,44 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         session.abort();
         assert!(kept.load(std::sync::atomic::Ordering::Relaxed) >= 2, "pointed again while idle");
+    }
+
+    #[test]
+    fn the_saved_request_round_trips_and_bad_ones_are_refused() {
+        let location: Location = "kuroko://192.168.64.1:7000/ABCD-EFGH".parse().unwrap();
+        let text = Saved::render(&location, "agent-vm");
+        assert!(text.starts_with("# Written by kuroko-client"), "{text}");
+        assert_eq!(Saved::parse(&text).unwrap(), Entry::Request { location, name: "agent-vm".into() });
+        for bad in ["", "proxy = \"kuroko://a/b\"", "proxy = \"kuroko://a/b#secret\"\nname = \"x\"", "proxy = \"kuroko://a/b\"\nname = \"../x\"", "proxy = \"kuroko://a/b\"\nname = \"x\"\nsecret = \"s\""] {
+            assert!(Saved::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A follower sees each code and note as it comes, then the outcome with the CA.
+    #[tokio::test]
+    async fn a_follower_gets_the_codes_then_the_outcome() {
+        let (sender, mut status) = watch::channel(Status::Connecting);
+        let path = std::env::temp_dir().join(format!("kuroko-follow-{}", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client = UnixStream::connect(&path).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let (_, mut write) = server.into_split();
+        let following = tokio::spawn(async move { follow(&mut status, &mut write).await });
+        // A watch keeps only the latest value; the real changes are seconds apart.
+        for status in [
+            Status::Pending("ABCD-EFGH".into()),
+            Status::Retrying("not approved in time".into()),
+            Status::Pending("IJKL-MNOP".into()),
+            Status::Joined { name: "agent-vm".into(), ca_pem: "-----CA-----\n".into() },
+        ] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sender.send(status).unwrap();
+        }
+        following.await.unwrap();
+        let mut got = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut BufReader::new(client), &mut got).await.unwrap();
+        assert_eq!(got, "pending ABCD-EFGH\nnote not approved in time\npending IJKL-MNOP\nok joined as agent-vm\n-----CA-----\n");
+        let _ = fs::remove_file(&path);
     }
 }

@@ -30,7 +30,7 @@ impl ServerCertVerifier for PinnedProxy {
         if normalize(&peer_id(end_entity)?) == self.id {
             Ok(ServerCertVerified::assertion())
         } else {
-            Err(Error::General("the proxy's key does not match the invitation".into()))
+            Err(Error::General("the proxy's key does not match the id it was given".into()))
         }
     }
 

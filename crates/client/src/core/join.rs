@@ -44,8 +44,58 @@ pub struct Joined {
     pub rejected_env: Vec<String>,
 }
 
-/// Connects to the proxy whose key has `proxy_id`.
+/// A request the proxy has parked: someone there must approve it, with the code.
+pub struct Waiting {
+    stream: TlsStream<TcpStream>,
+    /// For the person to read here and type at the proxy.
+    pub code: String,
+}
+
+impl Waiting {
+    /// Waits on the connection for the decision: let in, or refused (expired, or the
+    /// proxy gave up on it).
+    pub async fn decided(mut self) -> Result<(TlsStream<TcpStream>, Joined), JoinError> {
+        match answer(&mut self.stream).await? {
+            Answer::In(joined) => Ok((self.stream, joined)),
+            Answer::Pending(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the proxy issued a second code").into()),
+        }
+    }
+}
+
+/// What the proxy said to a request.
+pub enum Requested {
+    /// Let in at once: this key was already joined under that name.
+    In(TlsStream<TcpStream>, Joined),
+    /// Parked, until someone at the proxy approves.
+    Pending(Waiting),
+}
+
+/// Connects to the proxy whose key has `proxy_id` and joins, with an invitation or
+/// as a key that joined before.
 pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> Result<(TlsStream<TcpStream>, Joined), JoinError> {
+    let mut stream = open(address, proxy_id, me, hello).await?;
+    match answer(&mut stream).await? {
+        Answer::In(joined) => Ok((stream, joined)),
+        Answer::Pending(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "the proxy asked for approval of a joined key").into()),
+    }
+}
+
+/// Connects to the proxy whose key has `proxy_id` and asks to be let in as `name`.
+pub async fn request(address: &str, proxy_id: &str, me: &Identity, name: &str) -> Result<Requested, JoinError> {
+    let mut stream = open(address, proxy_id, me, Hello::Request(name)).await?;
+    match answer(&mut stream).await? {
+        Answer::In(joined) => Ok(Requested::In(stream, joined)),
+        Answer::Pending(code) => Ok(Requested::Pending(Waiting { stream, code })),
+    }
+}
+
+enum Answer {
+    In(Joined),
+    Pending(String),
+}
+
+/// The handshake, pinned to the proxy's key, and the opening message.
+async fn open(address: &str, proxy_id: &str, me: &Identity, hello: Hello<'_>) -> io::Result<TlsStream<TcpStream>> {
     let config = tls::client_config(me, proxy_id).map_err(io::Error::other)?;
     let addr = tokio::net::lookup_host(address).await?.next().ok_or_else(|| io::Error::other(format!("{address}: no address")))?;
     let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
@@ -58,15 +108,21 @@ pub async fn connect(address: &str, proxy_id: &str, me: &Identity, hello: Hello<
     let tcp = socket.connect(addr).await?;
     let mut stream = TlsConnector::from(Arc::new(config)).connect(tls::server_name(), tcp).await?;
     write_frame(&mut stream, hello.encode().as_bytes()).await?;
-    let reply = String::from_utf8_lossy(&read_frame(&mut stream, HELLO_LIMIT).await?).into_owned();
+    Ok(stream)
+}
+
+/// One reply from the proxy; after `Ok`, what it hands over with it.
+async fn answer(stream: &mut TlsStream<TcpStream>) -> Result<Answer, JoinError> {
+    let reply = String::from_utf8_lossy(&read_frame(stream, HELLO_LIMIT).await?).into_owned();
     match Reply::parse(&reply) {
         Some(Reply::Ok(name)) => {
-            let ca_pem = read_frame(&mut stream, CA_LIMIT).await?;
+            let ca_pem = read_frame(stream, CA_LIMIT).await?;
             let ca_pem = String::from_utf8(ca_pem).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "CA is not text"))?;
-            let env = read_frame(&mut stream, ENV_LIMIT).await?;
+            let env = read_frame(stream, ENV_LIMIT).await?;
             let (env, rejected_env) = kuroko_shared::env::decode(&String::from_utf8_lossy(&env));
-            Ok((stream, Joined { name: name.to_string(), ca_pem, env, rejected_env }))
+            Ok(Answer::In(Joined { name: name.to_string(), ca_pem, env, rejected_env }))
         }
+        Some(Reply::Pending(code)) => Ok(Answer::Pending(code.to_string())),
         Some(Reply::Refused(reason)) => Err(JoinError::Refused(reason.to_string())),
         None => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply from the proxy").into()),
     }

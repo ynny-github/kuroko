@@ -1,5 +1,6 @@
 //! What the proxy keeps between runs, as plain files in one private folder:
-//! its key, outstanding invitations, and the clients that have joined.
+//! its key, outstanding invitations, requests waiting for approval, and the
+//! clients that have joined.
 
 use kuroko_shared::join::check_name;
 use kuroko_shared::join::identity::Identity;
@@ -11,7 +12,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const INVITATION_TTL: u64 = 5 * 60;
+/// How long a request waits for someone to approve it before the proxy gives up on it.
+pub const REQUEST_TTL: u64 = 10 * 60;
 pub const CLIENT_TTL: u64 = 24 * 60 * 60;
+
+/// A client asking to be let in, waiting for someone at the proxy to approve it.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Request {
+    pub name: String,
+    pub id: String,
+    /// The address it connected from.
+    pub from: String,
+    pub expires: u64,
+}
 
 pub fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -29,7 +42,7 @@ impl State {
             restrict(dir, 0o700)?;
         }
         check_private(dir)?;
-        for sub in ["invitations", "clients"] {
+        for sub in ["invitations", "requests", "clients"] {
             fs::create_dir_all(dir.join(sub))?;
         }
         Ok(State { dir: dir.to_path_buf() })
@@ -90,6 +103,59 @@ impl State {
         (now < expires && check_name(name).is_ok()).then(|| name.to_string())
     }
 
+    /// Parks a request to join as `name` and returns its approval code; only the
+    /// code's hash is stored, so the list of requests cannot be used to approve one.
+    pub fn request(&self, name: &str, id: &str, from: &str, now: u64) -> io::Result<String> {
+        check_name(name)?;
+        let code = new_code();
+        let path = self.dir.join("requests").join(hash(&normalize_code(&code)));
+        write_private(&path, &format!("{name}\n{id}\n{from}\n{}\n", now + REQUEST_TTL))?;
+        Ok(code)
+    }
+
+    /// The requests still waiting, oldest first.
+    pub fn requests(&self, now: u64) -> Vec<Request> {
+        let Ok(entries) = fs::read_dir(self.dir.join("requests")) else { return Vec::new() };
+        let mut found: Vec<Request> = entries
+            .filter_map(|entry| parse_request(&fs::read_to_string(entry.ok()?.path()).ok()?))
+            .filter(|request| now < request.expires)
+            .collect();
+        found.sort_by_key(|request| request.expires);
+        found
+    }
+
+    /// Lets the request with this code in: its client is joined under the name it asked
+    /// for, as if invited. Returns that name. A code works at most once.
+    pub fn approve(&self, code: &str, now: u64) -> io::Result<Option<String>> {
+        let path = self.dir.join("requests").join(hash(&normalize_code(code)));
+        let claimed = path.with_extension(format!("approving-{}", rand::random::<u64>()));
+        // Of two approvals racing with one code, only one rename succeeds.
+        if fs::rename(&path, &claimed).is_err() {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&claimed);
+        let _ = fs::remove_file(&claimed);
+        let Some(request) = text.ok().as_deref().and_then(parse_request) else { return Ok(None) };
+        if now >= request.expires {
+            return Ok(None);
+        }
+        self.record(&request.name, &request.id, now)?;
+        Ok(Some(request.name))
+    }
+
+    /// The request's connection ended, so nothing is waiting for an approval any more.
+    pub fn forget_request(&self, code: &str) {
+        let _ = fs::remove_file(self.dir.join("requests").join(hash(&normalize_code(code))));
+    }
+
+    /// No connection survives a restart of the proxy, so no request does either.
+    pub fn clear_requests(&self) -> io::Result<()> {
+        for entry in fs::read_dir(self.dir.join("requests"))? {
+            fs::remove_file(entry?.path())?;
+        }
+        Ok(())
+    }
+
     /// Joins `id` as `name`, replacing whoever held that name before.
     pub fn record(&self, name: &str, id: &str, now: u64) -> io::Result<()> {
         check_name(name)?;
@@ -146,6 +212,26 @@ fn at(unix: u64) -> SystemTime {
 
 fn hash(secret: &str) -> String {
     HEXLOWER.encode(&Sha256::digest(secret.as_bytes()))
+}
+
+/// An approval code: 80 bits of randomness, shown as four groups of four base32
+/// characters, for a person to read off the client and type at the proxy.
+fn new_code() -> String {
+    let text = BASE32_NOPAD.encode(&rand::random::<[u8; 10]>());
+    let groups: Vec<&str> = text.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect();
+    groups.join("-")
+}
+
+/// Codes compare without their separators or case, so a code typed by hand still matches.
+fn normalize_code(code: &str) -> String {
+    code.chars().filter(|c| *c != '-' && !c.is_whitespace()).collect::<String>().to_ascii_uppercase()
+}
+
+fn parse_request(text: &str) -> Option<Request> {
+    let mut lines = text.lines();
+    let (name, id, from, expires) = (lines.next()?, lines.next()?, lines.next()?, lines.next()?.parse::<u64>().ok()?);
+    check_name(name).ok()?;
+    Some(Request { name: name.into(), id: id.into(), from: from.into(), expires })
 }
 
 
@@ -206,6 +292,45 @@ pub(crate) mod tests {
         assert_eq!(state.redeem(&late, 1000 + INVITATION_TTL), None);
         assert_eq!(state.redeem(&late, 1001), None, "an expired attempt still uses it up");
         assert_eq!(state.redeem("made-up", 1001), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_request_is_approved_once_by_its_code_and_then_the_client_is_joined() {
+        let (state, dir) = temp_state();
+        let code = state.request("agent-vm", "ID-1", "192.168.64.5:50000", 1000).unwrap();
+        assert_eq!(code.len(), 19, "four groups of four: {code}");
+        let waiting = state.requests(1000);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!((waiting[0].name.as_str(), waiting[0].id.as_str(), waiting[0].from.as_str()), ("agent-vm", "ID-1", "192.168.64.5:50000"));
+        assert_eq!(waiting[0].expires, 1000 + REQUEST_TTL);
+        assert!(!state.still_valid("agent-vm", "ID-1", 1001), "not joined until approved");
+
+        let typed = code.to_ascii_lowercase().replace('-', " ");
+        assert_eq!(state.approve(&typed, 1001).unwrap(), Some("agent-vm".into()));
+        assert!(state.still_valid("agent-vm", "ID-1", 1001));
+        assert_eq!(state.approve(&code, 1002).unwrap(), None, "a code works once");
+        assert!(state.requests(1002).is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn requests_expire_are_forgotten_and_do_not_survive_a_restart() {
+        let (state, dir) = temp_state();
+        let late = state.request("a", "ID-1", "x", 1000).unwrap();
+        assert!(state.requests(1000 + REQUEST_TTL).is_empty(), "expired ones are not listed");
+        assert_eq!(state.approve(&late, 1000 + REQUEST_TTL).unwrap(), None);
+        assert!(!state.still_valid("a", "ID-1", 1000 + REQUEST_TTL));
+        assert_eq!(state.approve("MADE-UP00-CODE-HERE", 1000).unwrap(), None);
+
+        let gone = state.request("b", "ID-2", "x", 1000).unwrap();
+        state.forget_request(&gone);
+        assert_eq!(state.approve(&gone, 1001).unwrap(), None, "its connection ended");
+
+        state.request("c", "ID-3", "x", 1000).unwrap();
+        state.clear_requests().unwrap();
+        assert!(state.requests(1000).is_empty());
+        assert!(State::open(&dir).is_ok());
         fs::remove_dir_all(dir).unwrap();
     }
 

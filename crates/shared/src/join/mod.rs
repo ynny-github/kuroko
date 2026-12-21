@@ -1,5 +1,6 @@
 //! What a client and the proxy say when a connection opens, before packets flow:
-//! the invitation, the frames, the client's hello and the proxy's reply.
+//! the proxy's location, the invitation, the frames, the client's hello and the
+//! proxy's reply.
 
 pub mod identity;
 pub mod tls;
@@ -12,30 +13,63 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The opening messages are short; anything longer is not a client of ours.
 pub const HELLO_LIMIT: usize = 256;
 
-#[derive(Debug, PartialEq)]
+/// Where a proxy is and which key it holds: public, so it can be kept and passed
+/// around freely. A client with this alone can ask to be let in (`Hello::Request`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Location {
+    pub address: String,
+    pub proxy_id: String,
+}
+
+impl FromStr for Location {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, String> {
+        let bad = || "a proxy's location looks like kuroko://<address>/<proxy id>".to_string();
+        let rest = text.trim().strip_prefix("kuroko://").ok_or_else(bad)?;
+        let (address, proxy_id) = rest.split_once('/').ok_or_else(bad)?;
+        if address.is_empty() || proxy_id.is_empty() || proxy_id.contains(['/', '#']) {
+            return Err(bad());
+        }
+        Ok(Location { address: address.into(), proxy_id: proxy_id.into() })
+    }
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "kuroko://{}/{}", self.address, self.proxy_id)
+    }
+}
+
+/// A location and a one-time secret: the right to join under a name the proxy chose.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Invitation {
     pub address: String,
     pub proxy_id: String,
     pub secret: String,
 }
 
+impl Invitation {
+    pub fn location(&self) -> Location {
+        Location { address: self.address.clone(), proxy_id: self.proxy_id.clone() }
+    }
+}
+
 impl FromStr for Invitation {
     type Err = String;
     fn from_str(text: &str) -> Result<Self, String> {
         let bad = || "an invitation looks like kuroko://<address>/<proxy id>#<secret>".to_string();
-        let rest = text.trim().strip_prefix("kuroko://").ok_or_else(bad)?;
-        let (address, rest) = rest.split_once('/').ok_or_else(bad)?;
-        let (proxy_id, secret) = rest.split_once('#').ok_or_else(bad)?;
-        if [address, proxy_id, secret].iter().any(|part| part.is_empty()) {
+        let (location, secret) = text.trim().split_once('#').ok_or_else(bad)?;
+        let location: Location = location.parse().map_err(|_| bad())?;
+        if secret.is_empty() {
             return Err(bad());
         }
-        Ok(Invitation { address: address.into(), proxy_id: proxy_id.into(), secret: secret.into() })
+        Ok(Invitation { address: location.address, proxy_id: location.proxy_id, secret: secret.into() })
     }
 }
 
 impl fmt::Display for Invitation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "kuroko://{}/{}#{}", self.address, self.proxy_id, self.secret)
+        write!(f, "{}#{}", self.location(), self.secret)
     }
 }
 
@@ -66,6 +100,9 @@ pub const ENV_LIMIT: usize = 16 * 1024;
 pub enum Hello<'a> {
     /// First connection: present the invitation's secret.
     Join(&'a str),
+    /// First connection without an invitation: ask to be let in under this name,
+    /// and wait on this connection for someone at the proxy to approve.
+    Request(&'a str),
     /// Later connections: the key alone shows we joined before.
     Resume,
 }
@@ -74,6 +111,7 @@ impl<'a> Hello<'a> {
     pub fn encode(&self) -> String {
         match self {
             Hello::Join(secret) => format!("join {secret}"),
+            Hello::Request(name) => format!("request {name}"),
             Hello::Resume => "resume".to_string(),
         }
     }
@@ -81,6 +119,7 @@ impl<'a> Hello<'a> {
     pub fn parse(text: &'a str) -> Option<Self> {
         match text.split_once(' ') {
             Some(("join", secret)) => Some(Hello::Join(secret)),
+            Some(("request", name)) => Some(Hello::Request(name)),
             None if text == "resume" => Some(Hello::Resume),
             _ => None,
         }
@@ -92,6 +131,9 @@ impl<'a> Hello<'a> {
 pub enum Reply<'a> {
     /// Let in, under this client name.
     Ok(&'a str),
+    /// Not yet: show this approval code to the person, and keep the connection open.
+    /// `Ok` or `Refused` follows on it once they decide or the request expires.
+    Pending(&'a str),
     /// Not let in, and why.
     Refused(&'a str),
 }
@@ -100,6 +142,7 @@ impl<'a> Reply<'a> {
     pub fn encode(&self) -> String {
         match self {
             Reply::Ok(name) => format!("ok {name}"),
+            Reply::Pending(code) => format!("pending {code}"),
             Reply::Refused(reason) => format!("error {reason}"),
         }
     }
@@ -107,6 +150,7 @@ impl<'a> Reply<'a> {
     pub fn parse(text: &'a str) -> Option<Self> {
         match text.split_once(' ')? {
             ("ok", name) => Some(Reply::Ok(name)),
+            ("pending", code) => Some(Reply::Pending(code)),
             ("error", reason) => Some(Reply::Refused(reason)),
             _ => None,
         }
@@ -146,16 +190,28 @@ mod tests {
         for bad in ["", "http://a/b#c", "kuroko://a/b", "kuroko://a#c", "kuroko:///b#c", "kuroko://a/#c", "kuroko://a/b#"] {
             assert!(bad.parse::<Invitation>().is_err(), "{bad:?}");
         }
+        assert_eq!(invitation.location().to_string(), "kuroko://127.0.0.1:7000/ABCD-EFGH");
+    }
+
+    #[test]
+    fn location_round_trip_and_rejects() {
+        let text = "kuroko://192.168.64.1:7000/ABCD-EFGH";
+        let location: Location = format!(" {text}\n").parse().unwrap();
+        assert_eq!(location, Location { address: "192.168.64.1:7000".into(), proxy_id: "ABCD-EFGH".into() });
+        assert_eq!(location.to_string(), text);
+        for bad in ["", "kuroko://a", "kuroko://a/", "kuroko:///b", "kuroko://a/b#secret", "kuroko://a/b/c", "http://a/b"] {
+            assert!(bad.parse::<Location>().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
     fn hello_and_reply_round_trip() {
-        for hello in [Hello::Join("SECRET"), Hello::Resume] {
+        for hello in [Hello::Join("SECRET"), Hello::Request("agent-vm"), Hello::Resume] {
             assert_eq!(Hello::parse(&hello.encode()), Some(hello));
         }
         assert_eq!(Hello::parse("resume now"), None);
         assert_eq!(Hello::parse("hello"), None);
-        for reply in [Reply::Ok("agent"), Reply::Refused("the invitation is unknown, used or expired")] {
+        for reply in [Reply::Ok("agent"), Reply::Pending("ABCD-EFGH-IJKL-MNOP"), Reply::Refused("the invitation is unknown, used or expired")] {
             assert_eq!(Reply::parse(&reply.encode()), Some(reply));
         }
         assert_eq!(Reply::parse("ok"), None);

@@ -1,13 +1,18 @@
 //! The client side. `setup` installs a resident carrier (run by the OS at boot)
 //! and steers the whole host's traffic into it; the carrier creates a TUN, joins the
-//! proxy with a one-time invitation, and carries the TUN's packets there. Its
-//! key exists only in memory: after the carrier restarts, invite it again.
+//! proxy, and carries the TUN's packets there. Its key exists only in memory: after
+//! the carrier restarts, it has to get in again, either with a new one-time
+//! invitation or, given the proxy's location and a name, by asking and being
+//! approved at the proxy.
 //!
 //!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client setup
 //!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join     (after a reboot)
+//!
+//!   sudo kuroko-client setup agent-vm $(kuroko address kuroko.toml 192.168.64.1:7000)
+//!   kuroko approve kuroko.toml <the code the client shows>                             (now, and after a reboot)
 
-use kuroko_shared::join::Invitation;
-use kuroko_client::core::daemon;
+use kuroko_shared::join::{Invitation, Location};
+use kuroko_client::core::daemon::{self, Entry};
 use kuroko_client::core::feature::Feature;
 use kuroko_client::features::env::hook::Hooks;
 use serde::Deserialize;
@@ -17,13 +22,17 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 const USAGE: &str = "usage:
-  sudo kuroko-client setup [--yes]           install, then join with the invitation on stdin
-  sudo kuroko-client setup --tailscale       the same, on a host whose traffic a Tailscale exit node running the proxy carries; no TUN here
-  sudo kuroko-client join                    join again, e.g. after a reboot, with the invitation on stdin
-  sudo kuroko-client uninstall               remove everything setup installed
-  kuroko-client daemon [--tailscale]         started by the OS; not for direct use
-  kuroko-client ssh-connect <host> <port>    run by ssh (ProxyCommand); not for direct use
+  sudo kuroko-client setup [--yes]                      install, then join with the invitation on stdin
+  sudo kuroko-client setup [--yes] <client> <location>  install, then ask the proxy at <location> to let this host in as <client>;
+                                                        approve with `kuroko approve` on the proxy's host, now and after every reboot
+  sudo kuroko-client setup --tailscale ...              either of the above, on a host whose traffic a Tailscale exit node running the proxy carries; no TUN here
+  sudo kuroko-client join                               join again, e.g. after a reboot, with the invitation on stdin
+  sudo kuroko-client request [<client> <location>]      show the code to approve and wait; with arguments, change what this host asks for
+  sudo kuroko-client uninstall                          remove everything setup installed
+  kuroko-client daemon [--tailscale]                    started by the OS; not for direct use
+  kuroko-client ssh-connect <host> <port>               run by ssh (ProxyCommand); not for direct use
 
+<location> is what `kuroko address` prints: kuroko://<address>/<proxy id>. It holds no secret.
 The whole host's traffic goes through the proxy, your own included. Until the
 carrier has joined, it is blocked rather than let out directly. To confine an
 agent on a machine you use yourself, run it in a VM and set up kuroko-client there.
@@ -44,6 +53,13 @@ pub fn read_invitation() -> Result<Invitation, String> {
     line.parse()
 }
 
+/// The name and location given on the command line: both public, so that is fine.
+fn requested(name: &str, location: &str) -> Result<Entry, String> {
+    kuroko_shared::join::check_name(name).map_err(|e| e.to_string())?;
+    let location: Location = location.parse()?;
+    Ok(Entry::Request { location, name: name.to_string() })
+}
+
 /// The client's own settings: what may change at any time.
 const CONFIG: &str = "/etc/kuroko/client.toml";
 
@@ -60,13 +76,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
 
 /// Hooks run as root, so whoever can write the file could run anything as root.
 fn trusted(uid: u32, mode: u32) -> Result<(), String> {
-    if uid != 0 {
-        return Err(format!("{CONFIG} is not owned by root; its hooks are not run"));
-    }
-    if mode & 0o022 != 0 {
-        return Err(format!("{CONFIG} can be written by others than root; its hooks are not run"));
-    }
-    Ok(())
+    kuroko_client::core::os::root_only(CONFIG, uid, mode).map_err(|e| format!("{e}; its hooks are not run"))
 }
 
 /// Read each time, so editing the file needs no restart (a restart would need a new invitation).
@@ -96,10 +106,27 @@ async fn run() -> Result<(), String> {
     }
     let carry = |flags: &[&str]| if flags.contains(&"--tailscale") { daemon::Carry::Tailscale } else { daemon::Carry::Tun };
     match args.split_first() {
-        Some((&"setup", flags)) if flags.iter().all(|f| matches!(*f, "--yes" | "--tailscale")) => {
-            daemon::setup(flags.contains(&"--yes"), carry(flags), read_invitation, &features()).await
+        Some((&"setup", rest)) => {
+            let (flags, positional): (Vec<&str>, Vec<&str>) = rest.iter().partition(|arg| arg.starts_with("--"));
+            if !flags.iter().all(|f| matches!(*f, "--yes" | "--tailscale")) {
+                return Err(USAGE.into());
+            }
+            let (yes, carry) = (flags.contains(&"--yes"), carry(&flags));
+            match positional[..] {
+                [] => daemon::setup(yes, carry, || read_invitation().map(Entry::Invitation), &features()).await,
+                [name, location] => {
+                    let entry = requested(name, location)?;
+                    daemon::setup(yes, carry, move || Ok(entry), &features()).await
+                }
+                _ => Err(USAGE.into()),
+            }
         }
         Some((&"join", [])) => daemon::join(read_invitation()?, &features()).await,
+        Some((&"request", [])) => daemon::request_entry(None, &features()).await,
+        Some((&"request", [name, location])) => {
+            let Entry::Request { location, name } = requested(name, location)? else { unreachable!() };
+            daemon::request_entry(Some((name, location)), &features()).await
+        }
         Some((&"uninstall", [])) => {
             daemon::uninstall(&features())?;
             if fs::exists(CONFIG).unwrap_or(false) {
@@ -136,6 +163,14 @@ mod tests {
         assert_eq!(parse_config("").unwrap().hooks.env_changed, None);
         assert!(parse_config("[hooks]\nenv_change = \"/x\"\n").is_err());
         assert!(parse_config("[hooks").is_err());
+    }
+
+    #[test]
+    fn a_request_needs_a_valid_name_and_a_location_without_a_secret() {
+        let entry = requested("agent-vm", "kuroko://192.168.64.1:7000/ABCD").unwrap();
+        assert_eq!(entry, Entry::Request { location: "kuroko://192.168.64.1:7000/ABCD".parse().unwrap(), name: "agent-vm".into() });
+        assert!(requested("../x", "kuroko://192.168.64.1:7000/ABCD").is_err());
+        assert!(requested("agent-vm", "kuroko://192.168.64.1:7000/ABCD#SECRET").is_err(), "an invitation is not a location");
     }
 
     #[test]
