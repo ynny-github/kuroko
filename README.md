@@ -35,7 +35,7 @@ mise exec -- cargo build --release
 実行ファイルは 2 つで、それぞれ別のクレートです。両方が守る約束(鍵と id、TLS の方式、参加のときのメッセージ、環境変数の一覧の形式と検査、両方が参照する定数)だけを `crates/shared`(`kuroko-shared`)に置き、それぞれの側の振る舞いはその側のクレートに置きます。proxy と client は互いに依存せず、両方を使うテストは `crates/integration-tests` にあります。
 
 - `kuroko`(`crates/proxy`): proxy。常駐して client を受け、判定し、secret を挿入する。一般ユーザーで動かす。
-- `kuroko-client`(`crates/client`): client の側で常駐し、TUN を作り、招待か承認で proxy に参加して、パケットを運ぶ。セットアップに root が必要。設定も secret も持たない。
+- `kuroko-client`(`crates/client`): client の側で常駐し、TUN を作り、招待か承認で proxy に参加して、パケットを運ぶ。セットアップに root が必要。設定も secret も持たず、ディスクに残すのは 1 回限りの再接続トークンだけ。
 
 ### proxy を動かす
 
@@ -44,7 +44,7 @@ kuroko serve /path/to/kuroko.toml
 ```
 
 設定の `listen`(既定 `127.0.0.1:7000`)で、client からの TLS の接続を待ち受けます。
-proxy の鍵、招待、承認待ちの申し出、参加の記録は、設定ファイルの隣の `state/` に置きます。このフォルダーは proxy を動かすユーザーだけが読み書きできる権限(`chmod 700`)でなければなりません。
+proxy の鍵、招待、承認待ちの申し出、参加の記録(再接続トークンのハッシュを含む)は、設定ファイルの隣の `state/` に置きます。このフォルダーは proxy を動かすユーザーだけが読み書きできる権限(`chmod 700`)でなければなりません。
 
 ログインしたときに自動で動かすには、proxy を動かすユーザーで(`sudo` なしで)登録します。macOS では launchd のユーザーのエージェントになり、ログは `~/Library/Logs/kuroko.log` に出ます。Linux では systemd のユーザーのサービス(`~/.config/systemd/user/kuroko.service`)になり、ログは `~/.local/state/kuroko/kuroko.log` に出ます。ログは大きくなると `kuroko.log.1`、`kuroko.log.2` と送られ、それより古いものは消えます(`kuroko serve --log <file>` と同じ)。大きさと残す数は設定で変えられます。
 
@@ -67,9 +67,9 @@ kuroko uninstall                      # 止めて、登録を外す
 ### client を参加させる
 
 client の名前は、参加の記録、取り消し(`kuroko revoke`)、ログで client を見分けるのに使います。規則はすべての client に共通なので、名前は設定に書かなくてかまいません。
-client の鍵はメモリの上だけにあるので、client のホストを再起動するたびに参加し直します。参加のさせ方は 2 つあります。
+最初の参加のさせ方は 2 つあります。一度参加した client は、再起動の後は自分で戻ります(下の「再起動の後」)。
 
-- **承認**: client が名前を添えて参加を申し出て、人が proxy のホストで承認する。再起動の後に人がすることは proxy のホストでのコマンド 1 つで、client のホストに入る必要はない。手で動かすときはこちら([ADR 0020](docs/adr/0020-let-clients-in-by-approving-their-request-at-the-proxy.md))。
+- **承認**: client が名前を添えて参加を申し出て、人が proxy のホストで承認する。client のホストに入る必要はない。手で動かすときはこちら([ADR 0020](docs/adr/0020-let-clients-in-by-approving-their-request-at-the-proxy.md))。
 - **招待**: proxy で 1 回限りの招待を出して、client のホストに貼り付ける。承認する人がいない自動化向け([ADR 0001](docs/adr/0001-join-clients-with-one-time-invitations.md))。
 
 どちらも、client の側では、そのホストの全通信を proxy に流すようにセットアップします(macOS と Linux)。人が普段使うマシンでエージェントを動かすときは、エージェントを VM に入れ、VM の中で client をセットアップします(ADR 0016)。
@@ -100,7 +100,7 @@ kuroko pending /path/to/kuroko.toml                      # 名前、接続元、
 kuroko approve /path/to/kuroko.toml ABCD-EFGH-IJKL-MNOP
 ```
 
-- 名前と所在は `/etc/kuroko/proxy.toml` に保存され、常駐の `kuroko-client` は起動のたびに自分で申し出ます。再起動の後は、proxy のホストで `kuroko approve` を実行するだけです。コードは client のログ(macOS は `/var/log/kuroko-client.log`、Linux は `journalctl -u kuroko-client`)に出ます。client のホストの端末で見たいときや、CA の登録をやり直したいときは `sudo kuroko-client request` を実行します。承認されるまで待ち、承認されたら終わります。
+- 名前と所在は `/etc/kuroko/proxy.toml` に保存されます。再接続トークンで戻れないとき(下の「再起動の後」)、常駐の `kuroko-client` は起動のたびに自分で申し出ます。コードは client のログ(macOS は `/var/log/kuroko-client.log`、Linux は `journalctl -u kuroko-client`)に出ます。client のホストの端末で見たいときや、CA の登録をやり直したいときは `sudo kuroko-client request` を実行します。承認されるまで待ち、承認されたら終わります。
 - 承認コードは、申し出 1 件ごとに proxy が発行する乱数で、10 分で期限が切れます。切れたら client は新しいコードで申し出直します。`kuroko pending` にコードは出ません。コードは client の画面から読んでください。同じ名前を名乗った別の相手を、名前だけで承認してしまわないためです。
 - 同時に待てる申し出は 16 件です。超えた分は断られ、client は間を置いて申し出直します。参加済みの client の通信には影響しません。
 - 取り消した(`kuroko revoke`)client は申し出直して `kuroko pending` に現れ続けますが、承認しなければ入れません。
@@ -120,21 +120,31 @@ client の側では、招待を標準入力から渡します。コマンドの�
 # このホストの全通信を流す(警告と確認が出る。--yes で省ける)
 kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client setup
 
-# 再起動の後など、参加し直すとき
+# 再接続トークンで戻れなくなったときなど、参加し直すとき
 kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join
 ```
 
 別のホストの client には、招待を ssh などで流し込みます(`kuroko invite ... | ssh client-host sudo kuroko-client join`)。
 
+#### 再起動の後
+
+client の鍵はメモリの上だけにあり、常駐の `kuroko-client` が止まると消えます。代わりに、proxy は参加を認めるたびに 1 回限りの再接続トークンを発行し、client はそれだけを `/etc/kuroko/token`(root だけが読める)に残します。再起動した client は新しい鍵を作り、トークンを見せて同じ名前の client として戻ります。人がすることはありません([ADR 0021](docs/adr/0021-bring-clients-back-after-a-reboot-with-a-rotating-resume-token.md))。
+
+- トークンは使うたびに新しいものに置き換わります。client が新しいものを保存したと proxy に伝えるまでは、前のものも使えます。
+- 使用済みのトークンが proxy に届いたら、複製されたものとみなして、その client を取り消し、ログに出します。本物の client は次の接続で断られ、承認の申し出に落ちるので、`kuroko pending` に現れます。承認か招待で参加させ直してください。VM のスナップショットを戻したときも同じことが起きます。
+- トークンは 30 日で期限が切れます。それより長く止めていた client は、承認か招待で参加させ直します。
+- トークンは、既定では参加したときの接続元の IP からしか受け付けません。IP が変わる client は、`kuroko invite --any-source` か `kuroko approve --any-source` で参加させると、どこからでも受け付けます。
+- `kuroko revoke` はトークンごと無効にします。
+
 #### セットアップの中身
 
-やめるときは `sudo kuroko-client uninstall` を実行します。`setup` が置いたものをすべて外し、保存した所在も消します。
+やめるときは `sudo kuroko-client uninstall` を実行します。`setup` が置いたものをすべて外し、保存した所在と再接続トークンも消します。
 
 以前の版で `setup --user` を使ったホストでは、新しい版に上げる前に、その版の `sudo kuroko-client uninstall` を実行してください。新しい版は `--user` で置いたファイル(ユーザーのホームの fish と environment.d の設定)を消せません。
 
 `setup` は次を行います。
 
-- `kuroko-client` を `/usr/local/libexec/kuroko-client` に置き、macOS では launchd、Linux では systemd(`kuroko-client.service`)に登録する。起動時に自動で立ち上がり、TUN を作って、保存した所在があれば参加を申し出、なければ招待を待つ。
+- `kuroko-client` を `/usr/local/libexec/kuroko-client` に置き、macOS では launchd、Linux では systemd(`kuroko-client.service`)に登録する。起動時に自動で立ち上がり、TUN を作って、再接続トークンがあればそれで戻り、なければ保存した所在に申し出るか招待を待つ。
 - macOS では、pf の規則を `com.apple/kuroko` の anchor に読み込む。`/etc/pf.conf` は書き換えない。
 - Linux では、印のない通信をすべて経路表 209 で TUN に向け、carrier の proxy への接続、外から入った接続への返事、ローカルのネットワークの通信にだけ nftables の `inet kuroko` テーブルで印を付けて、TUN を通さない。コンテナや VM のようにホストが転送する通信も同じく TUN に入る。TUN 以外から出ようとする印のない通信は止める(キルスイッチ)。systemd-resolved があれば、問い合わせを TUN の先(`10.209.0.2`)に向ける。ほかのテーブルは触らない([ADR 0017](docs/adr/0017-route-everything-but-the-carrier-into-the-tun.md))。
 - systemd-networkd の再起動などで経路の規則(`ip rule`)が消えても、通信は外へ出ずに止まり、`kuroko-client` が 5 秒以内に規則を戻します。`nft flush ruleset` のように nftables の規則を消しても外へは出ませんが、外から入った接続(ssh など)に返事ができなくなり、遠隔からは入れなくなります。`kuroko-client` を再起動するか、ホストを再起動すると規則が戻ります。
@@ -142,9 +152,9 @@ kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join
 
 参加している間だけ、ホストの通信が TUN を通って proxy に流れます。参加していない間(再起動の直後、proxy に拒否された後、異常終了の後)は、ホストの通信は止まり、proxy を通らずに外へ出ることはありません。
 
-- client の鍵はメモリの上だけにあり、常駐の `kuroko-client` が止まると消えます。その後は、申し出と承認、または招待からやり直します。
+- client の鍵はメモリの上だけにあり、常駐の `kuroko-client` が止まると消えます。その後は再接続トークンで戻り、それが使えなければ申し出と承認、または招待からやり直します。
 - 接続が切れても、同じ鍵で接続し直します。proxy を再起動しても参加は続きます。
-- 最後の接続から 24 時間たった参加は無効になります。同じ名前で新しく参加すると、古いほうは無効になります。
+- 最後の接続から 24 時間たった鍵は無効になります(再接続トークンは 30 日)。同じ名前で新しく参加すると、古いほうは無効になります。
 - 参加を取り消すと、接続中のものも数秒で切れ、その client の通信は止まります。
 - IPv4 と IPv6 の両方を proxy に流します。リンクローカル(`fe80::/10`)宛ての IPv6 は、TUN 越しに返事を受け取れないため拒否します。
 - 参加していない間の IPv6 はすぐ拒否されますが、macOS の IPv4 は時間切れで失敗します。Linux ではどちらもすぐ拒否されます。
@@ -429,7 +439,7 @@ client の ssh には、proxy が ssh-agent として見えます(ADR 0009)。�
 mise exec -- cargo test
 ```
 
-単体テストのほかに、同じプロセスの中で proxy と client を立てて、招待と承認による参加の成功と拒否、保留の上限を本物の TLS で確かめるテスト(`crates/integration-tests/tests/join.rs`)があります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
+単体テストのほかに、同じプロセスの中で proxy と client を立てて、招待と承認による参加の成功と拒否、保留の上限、再接続トークンによる復帰と複製の検知を本物の TLS で確かめるテスト(`crates/integration-tests/tests/join.rs`)があります。パケットを受けて外へ中継するまでの一連の経路を通すテストはありません。
 
 ## curl で試す
 

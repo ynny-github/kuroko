@@ -92,8 +92,12 @@ pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> io::Re
 
 /// After a reply of `Ok`, the proxy sends its CA certificate (PEM) in a frame of at most this size,
 pub const CA_LIMIT: usize = 16 * 1024;
-/// then the client's environment list (`env::encode`) in one of at most this size.
+/// then the client's environment list (`env::encode`) in one of at most this size,
 pub const ENV_LIMIT: usize = 16 * 1024;
+/// then a fresh resume token (at most HELLO_LIMIT), for the client to keep on disk and
+/// present after it has lost its key. The client answers with `TOKEN_SAVED` once the
+/// token is on disk; only then does the proxy let the one before it die.
+pub const TOKEN_SAVED: &str = "saved";
 
 /// The client's first message.
 #[derive(Debug, PartialEq)]
@@ -103,6 +107,9 @@ pub enum Hello<'a> {
     /// First connection without an invitation: ask to be let in under this name,
     /// and wait on this connection for someone at the proxy to approve.
     Request(&'a str),
+    /// First connection of a new key, after a reboot: the resume token the proxy
+    /// handed to the key before shows which client this is.
+    Token(&'a str),
     /// Later connections: the key alone shows we joined before.
     Resume,
 }
@@ -112,6 +119,7 @@ impl<'a> Hello<'a> {
         match self {
             Hello::Join(secret) => format!("join {secret}"),
             Hello::Request(name) => format!("request {name}"),
+            Hello::Token(token) => format!("token {token}"),
             Hello::Resume => "resume".to_string(),
         }
     }
@@ -120,6 +128,7 @@ impl<'a> Hello<'a> {
         match text.split_once(' ') {
             Some(("join", secret)) => Some(Hello::Join(secret)),
             Some(("request", name)) => Some(Hello::Request(name)),
+            Some(("token", token)) => Some(Hello::Token(token)),
             None if text == "resume" => Some(Hello::Resume),
             _ => None,
         }
@@ -206,7 +215,7 @@ mod tests {
 
     #[test]
     fn hello_and_reply_round_trip() {
-        for hello in [Hello::Join("SECRET"), Hello::Request("agent-vm"), Hello::Resume] {
+        for hello in [Hello::Join("SECRET"), Hello::Request("agent-vm"), Hello::Token("TOKEN"), Hello::Resume] {
             assert_eq!(Hello::parse(&hello.encode()), Some(hello));
         }
         assert_eq!(Hello::parse("resume now"), None);

@@ -1,15 +1,13 @@
 //! The client side. `setup` installs a resident carrier (run by the OS at boot)
 //! and steers the whole host's traffic into it; the carrier creates a TUN, joins the
-//! proxy, and carries the TUN's packets there. Its key exists only in memory: after
-//! the carrier restarts, it has to get in again, either with a new one-time
-//! invitation or, given the proxy's location and a name, by asking and being
-//! approved at the proxy.
+//! proxy, and carries the TUN's packets there. Its key exists only in memory; what it
+//! keeps on disk is a one-time resume token from the proxy, so after a reboot it comes
+//! back by itself (ADR 0021). The first time, and when the token is refused, it gets
+//! in with a one-time invitation or by asking and being approved at the proxy.
 //!
 //!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client setup
-//!   kuroko invite kuroko.toml agent-vm 192.168.64.1:7000 | sudo kuroko-client join     (after a reboot)
-//!
 //!   sudo kuroko-client setup agent-vm $(kuroko address kuroko.toml 192.168.64.1:7000)
-//!   kuroko approve kuroko.toml <the code the client shows>                             (now, and after a reboot)
+//!   kuroko approve kuroko.toml <the code the client shows>
 
 use kuroko_shared::join::{Invitation, Location};
 use kuroko_client::core::daemon::{self, Entry};
@@ -26,13 +24,15 @@ const USAGE: &str = "usage:
   sudo kuroko-client setup [--yes] <client> <location>  install, then ask the proxy at <location> to let this host in as <client>;
                                                         approve with `kuroko approve` on the proxy's host, now and after every reboot
   sudo kuroko-client setup --tailscale ...              either of the above, on a host whose traffic a Tailscale exit node running the proxy carries; no TUN here
-  sudo kuroko-client join                               join again, e.g. after a reboot, with the invitation on stdin
+  sudo kuroko-client join                               join again with an invitation on stdin, e.g. after the resume token was refused
   sudo kuroko-client request [<client> <location>]      show the code to approve and wait; with arguments, change what this host asks for
   sudo kuroko-client uninstall                          remove everything setup installed
   kuroko-client daemon [--tailscale]                    started by the OS; not for direct use
   kuroko-client ssh-connect <host> <port>               run by ssh (ProxyCommand); not for direct use
 
 <location> is what `kuroko address` prints: kuroko://<address>/<proxy id>. It holds no secret.
+Once joined, the carrier keeps a one-time resume token in /etc/kuroko/token and comes back by itself
+after a reboot, for 30 days of being off at most. The key itself is never written to disk.
 The whole host's traffic goes through the proxy, your own included. Until the
 carrier has joined, it is blocked rather than let out directly. To confine an
 agent on a machine you use yourself, run it in a VM and set up kuroko-client there.

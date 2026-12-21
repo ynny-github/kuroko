@@ -1,11 +1,11 @@
 //! The long-running proxy: accepts clients that hold an invitation, that have
-//! joined before, or that ask and are approved here, and routes each one's packets
-//! under that client's rules.
+//! joined before, that bring back a resume token, or that ask and are approved
+//! here, and routes each one's packets under that client's rules.
 
 use kuroko_shared::join::identity::peer_id;
-use kuroko_shared::join::{HELLO_LIMIT, Hello, Reply, check_name, read_frame, write_frame};
+use kuroko_shared::join::{HELLO_LIMIT, Hello, Reply, TOKEN_SAVED, check_name, read_frame, write_frame};
 use crate::core::router::{Client, Destinations, Plugins, log_line, run};
-use crate::core::state::{REQUEST_TTL, State, unix_now};
+use crate::core::state::{REQUEST_TTL, Source, State, TokenOutcome, unix_now};
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -19,6 +19,8 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client has to say it saved the token it was handed.
+const SAVED_TIMEOUT: Duration = Duration::from_secs(10);
 /// How soon a revoked or replaced client is cut off.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// How many requests may wait for approval at once. More are refused at once, so
@@ -156,12 +158,20 @@ async fn admit<'a>(proxy: &'a Proxy, tcp: TcpStream, src: SocketAddr) -> Result<
 
     let decided = match Hello::parse(&hello) {
         Some(Hello::Join(secret)) => match proxy.state.redeem(secret, now) {
-            Some(name) => proxy.state.record(&name, &id, now).map(|_| name).map_err(|e| e.to_string()),
+            Some((name, any_source)) => {
+                let source = Source::pinned(src.ip(), any_source);
+                proxy.state.record(&name, &id, source, now).map(|_| name).map_err(|e| e.to_string())
+            }
             None => Err("the invitation is unknown, used or expired".to_string()),
         },
         Some(Hello::Resume) => match proxy.state.lookup(&id, now) {
             Some(name) => Ok(name),
             None => Err("this key has not joined, or was revoked or expired".to_string()),
+        },
+        Some(Hello::Token(token)) => match proxy.state.redeem_token(token, src.ip(), &id, now).map_err(|e| e.to_string())? {
+            TokenOutcome::Accepted(name) => Ok(name),
+            TokenOutcome::Reused(name) => Err(format!("this token was used before, so it was copied: {name} is revoked; approve or invite it again")),
+            TokenOutcome::Refused => Err("the token is unknown, expired, or presented from another address".to_string()),
         },
         // A key that is already joined under that name has nothing to wait for.
         Some(Hello::Request(name)) if proxy.state.lookup(&id, now).as_deref() == Some(name) => Ok(name.to_string()),
@@ -176,7 +186,7 @@ async fn admit<'a>(proxy: &'a Proxy, tcp: TcpStream, src: SocketAddr) -> Result<
     };
     match decided {
         Ok(name) => {
-            let_in(proxy, &mut stream, &name).await?;
+            let_in(proxy, &mut stream, &name, now).await?;
             Ok(Admitted::In(stream, name, id))
         }
         Err(reason) => {
@@ -220,7 +230,7 @@ async fn await_approval(proxy: &Proxy, mut stream: TlsStream<TcpStream>, name: &
     proxy.state.forget_request(code);
     match decided {
         Ok(()) => {
-            let_in(proxy, &mut stream, name).await?;
+            let_in(proxy, &mut stream, name, unix_now()).await?;
             Ok(stream)
         }
         Err(reason) => {
@@ -230,12 +240,23 @@ async fn await_approval(proxy: &Proxy, mut stream: TlsStream<TcpStream>, name: &
     }
 }
 
-/// Tells the client it is in, and hands it what it needs: the CA and the environment.
-async fn let_in(proxy: &Proxy, stream: &mut TlsStream<TcpStream>, name: &str) -> Result<(), String> {
+/// Tells the client it is in, and hands it what it needs: the CA, the environment,
+/// and a resume token for after its next reboot. The token before it stays good
+/// until the client says this one is on disk.
+async fn let_in(proxy: &Proxy, stream: &mut TlsStream<TcpStream>, name: &str, now: u64) -> Result<(), String> {
+    let token = proxy.state.issue_token(name, now).map_err(|e| e.to_string())?;
     write_frame(stream, Reply::Ok(name).encode().as_bytes()).await.map_err(|e| e.to_string())?;
     write_frame(stream, proxy.setup.ca_pem.as_bytes()).await.map_err(|e| e.to_string())?;
     let env = kuroko_shared::env::encode(&proxy.setup.env);
-    write_frame(stream, env.as_bytes()).await.map_err(|e| e.to_string())
+    write_frame(stream, env.as_bytes()).await.map_err(|e| e.to_string())?;
+    write_frame(stream, token.as_bytes()).await.map_err(|e| e.to_string())?;
+    let saved = tokio::time::timeout(SAVED_TIMEOUT, read_frame(stream, HELLO_LIMIT)).await;
+    match saved {
+        Ok(Ok(frame)) if frame == TOKEN_SAVED.as_bytes() => proxy.state.token_saved(name, now).map_err(|e| e.to_string()),
+        Ok(Ok(_)) => Err("unexpected message in place of the token confirmation".to_string()),
+        Ok(Err(e)) => Err(format!("left before confirming the token: {e}")),
+        Err(_) => Err("did not confirm the token in time".to_string()),
+    }
 }
 
 #[cfg(test)]

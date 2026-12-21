@@ -18,7 +18,7 @@ use macos as service;
 
 use crate::core::carrier::carry;
 use crate::core::feature::{Feature, Features, connected};
-use crate::core::join::{JoinError, Joined, Requested, connect, request};
+use crate::core::join::{JoinError, Joined, Requested, connect, read_token, request};
 use crate::core::steer::{ADDRESS, PEER};
 use futures::{SinkExt, StreamExt};
 use kuroko_shared::join::identity::Identity;
@@ -28,6 +28,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,9 +40,12 @@ use tokio::task::JoinHandle;
 pub const BIN: &str = "/usr/local/libexec/kuroko-client";
 /// Only root can open it, so only root can hand the carrier an invitation.
 const SOCKET: &str = "/var/run/kuroko-client.sock";
-/// The proxy this host asks to join and the name it asks for, kept across reboots
-/// so the carrier asks by itself at start. Public information: no key, no secret.
+/// The proxy this host joined and the name it has there, kept across reboots so the
+/// carrier comes back by itself at start. Public information: no key, no secret.
 pub const SAVED: &str = "/etc/kuroko/proxy.toml";
+/// The resume token the proxy handed over last (ADR 0021): root's alone. It works
+/// once, from this host's address, for 30 days; a new one replaces it on every connection.
+pub const TOKEN: &str = "/etc/kuroko/token";
 const RETRY_MAX: Duration = Duration::from_secs(30);
 
 type TunFramed = tokio_util::codec::Framed<tun::AsyncDevice, tun::TunPacketCodec>;
@@ -62,8 +66,9 @@ pub enum Entry {
     /// Once with the invitation, then with the key alone. Turned away later (revoked,
     /// replaced, expired): stop, and block until someone brings a new invitation.
     Invitation(Invitation),
-    /// Ask under this name, show the proxy's code, and wait for someone at the proxy
-    /// to approve; then the key alone. Turned away later: ask again, with a new key.
+    /// With the resume token on disk if there is one; else ask under this name, show
+    /// the proxy's code, and wait for someone at the proxy to approve. Then the key
+    /// alone. Turned away later: the same again, with a new key.
     Request { location: Location, name: String },
 }
 
@@ -176,7 +181,8 @@ pub async fn daemon(features: Features, carry: Carry) -> Result<(), String> {
         feature.start()?;
     }
 
-    // After a reboot, nobody has to come here: the carrier asks, and the person approves at the proxy.
+    // After a reboot, nobody has to come here: the carrier comes back with its token,
+    // or asks and the person approves at the proxy.
     let mut session: Option<Session> = match saved() {
         Ok(Some(entry)) => start(entry, &features, tunnel.as_ref()).ok(),
         Ok(None) => None,
@@ -300,11 +306,28 @@ async fn session(entry: Entry, features: Features, carried: Option<(Arc<os::Stee
     let mut me = Identity::generate();
     let mut member = false;
     let mut wait = Duration::from_secs(1);
+    let keep = Some(Path::new(TOKEN));
     loop {
         let got = match (&entry, member) {
-            (_, true) => connect(&location.address, &location.proxy_id, &me, Hello::Resume).await,
-            (Entry::Invitation(invitation), false) => connect(&location.address, &location.proxy_id, &me, Hello::Join(&invitation.secret)).await,
-            (Entry::Request { name, .. }, false) => match request(&location.address, &location.proxy_id, &me, name).await {
+            (_, true) => connect(&location.address, &location.proxy_id, &me, Hello::Resume, keep).await,
+            (Entry::Invitation(invitation), false) => connect(&location.address, &location.proxy_id, &me, Hello::Join(&invitation.secret), keep).await,
+            // A token from before the reboot brings the new key back without anyone's help.
+            (Entry::Request { .. }, false) if read_token(Path::new(TOKEN)).is_some() => {
+                let token = read_token(Path::new(TOKEN)).unwrap_or_default();
+                match connect(&location.address, &location.proxy_id, &me, Hello::Token(&token), keep).await {
+                    Err(JoinError::Refused(reason)) => {
+                        // Dead for good (expired, revoked, or copied and used): ask instead, right away.
+                        eprintln!("kuroko-client: the proxy refused the resume token: {reason}; asking for approval instead");
+                        let _ = status.send(Status::Retrying(format!("the resume token was refused: {reason}")));
+                        if fs::remove_file(TOKEN).is_ok() {
+                            continue;
+                        }
+                        Err(JoinError::Refused(reason)) // the file stays: wait before trying again
+                    }
+                    other => other,
+                }
+            }
+            (Entry::Request { name, .. }, false) => match request(&location.address, &location.proxy_id, &me, name, keep).await {
                 Ok(Requested::In(stream, joined)) => Ok((stream, joined)),
                 Ok(Requested::Pending(waiting)) => {
                     eprintln!("kuroko-client: asked to join as {name}; on the proxy's host, run: kuroko approve <config.toml> {}", waiting.code);
@@ -323,6 +346,10 @@ async fn session(entry: Entry, features: Features, carried: Option<(Arc<os::Stee
                     eprintln!("kuroko-client: could not steer into the TUN: {e}");
                 }
                 eprintln!("kuroko-client: {} as {}", if member { "reconnected" } else { "joined" }, joined.name);
+                // So the carrier comes back by itself after a reboot, however it got in this time.
+                if let Err(e) = save(&location, &joined.name) {
+                    eprintln!("kuroko-client: {e}");
+                }
                 member = true;
                 wait = Duration::from_secs(1);
                 let _ = status.send(Status::Joined { name: joined.name.clone(), ca_pem: joined.ca_pem.clone() });
@@ -470,7 +497,7 @@ async fn ask(line: &str, features: &[Arc<dyn Feature>]) -> Result<(), String> {
                 }
                 // Here, not in the daemon: macOS may ask the person at the terminal to approve.
                 let name = message.trim_start_matches("joined as ").to_string();
-                let joined = Joined { name, ca_pem, env: Vec::new(), rejected_env: Vec::new() };
+                let joined = Joined { name, ca_pem, env: Vec::new(), rejected_env: Vec::new(), token: String::new() };
                 return features.iter().try_for_each(|feature| feature.joined_here(&joined));
             }
             Some(("error", reason)) => return Err(reason.to_string()),
@@ -521,7 +548,9 @@ pub async fn setup(yes: bool, carry: Carry, entry: impl FnOnce() -> Result<Entry
     fs::create_dir_all("/usr/local/libexec").map_err(|e| e.to_string())?;
     fs::copy(&me, BIN).map_err(|e| format!("{BIN}: {e}"))?;
     fs::set_permissions(BIN, fs::Permissions::from_mode(0o755)).map_err(|e| format!("{BIN}: {e}"))?;
-    // Saved before the carrier starts, so it asks by itself, now and after every reboot.
+    // A fresh start: no token from an earlier membership of this host. With a request,
+    // the saving is done before the carrier starts, so it asks by itself.
+    let _ = fs::remove_file(TOKEN);
     match &entry {
         Entry::Request { location, name } => save(location, name)?,
         Entry::Invitation(_) => {
@@ -549,7 +578,7 @@ pub fn uninstall(features: &[Arc<dyn Feature>]) -> Result<(), String> {
     service::remove();
     os::release()?;
     features.iter().for_each(|feature| feature.uninstall());
-    for path in [BIN, SOCKET, SAVED] {
+    for path in [BIN, SOCKET, SAVED, TOKEN] {
         let _ = fs::remove_file(path);
     }
     eprintln!("removed kuroko-client; the host's traffic now goes out directly");

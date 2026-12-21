@@ -1,6 +1,6 @@
 //! What the proxy keeps between runs, as plain files in one private folder:
 //! its key, outstanding invitations, requests waiting for approval, and the
-//! clients that have joined.
+//! clients that have joined, each with the resume tokens it holds.
 
 use kuroko_shared::join::check_name;
 use kuroko_shared::join::identity::Identity;
@@ -8,13 +8,119 @@ use data_encoding::{BASE32_NOPAD, HEXLOWER};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const INVITATION_TTL: u64 = 5 * 60;
 /// How long a request waits for someone to approve it before the proxy gives up on it.
 pub const REQUEST_TTL: u64 = 10 * 60;
+/// How long a key stays a member without being seen.
 pub const CLIENT_TTL: u64 = 24 * 60 * 60;
+/// How long a resume token works; a client off for longer is approved or invited again.
+pub const TOKEN_TTL: u64 = 30 * 24 * 60 * 60;
+/// How many used tokens a record remembers, to tell a reused one from a made-up one.
+const USED_KEPT: usize = 8;
+
+/// Where a client's resume token is accepted from (ADR 0021).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// Only from the address it joined from.
+    Ip(IpAddr),
+    /// From anywhere: for clients whose address changes.
+    Any,
+}
+
+impl Source {
+    /// Pinned to `ip` unless the person asked for `any`.
+    pub fn pinned(ip: IpAddr, any: bool) -> Self {
+        if any { Source::Any } else { Source::Ip(ip) }
+    }
+
+    fn allows(self, ip: IpAddr) -> bool {
+        match self {
+            Source::Any => true,
+            Source::Ip(pinned) => pinned == ip,
+        }
+    }
+}
+
+/// What a resume token did when presented.
+#[derive(Debug, PartialEq)]
+pub enum TokenOutcome {
+    /// The client named is a member again, under the new key.
+    Accepted(String),
+    /// A token that was used before came back: copied. The client named is revoked.
+    Reused(String),
+    /// Unknown, expired, or from another address; nothing changes.
+    Refused,
+}
+
+/// One joined client: `clients/<name>`.
+#[derive(Debug, PartialEq, Clone)]
+struct Record {
+    id: String,
+    source: Source,
+    /// Tokens that still work, as (hash, expires), oldest first. Normally one; two
+    /// between handing a new one over and the client confirming it saved it.
+    tokens: Vec<(String, u64)>,
+    /// Hashes of tokens that worked once, newest last.
+    used: Vec<String>,
+}
+
+impl Record {
+    fn new(id: &str, source: Source) -> Self {
+        Record { id: id.into(), source, tokens: Vec::new(), used: Vec::new() }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let first = lines.next()?.trim();
+        // The first format held the id alone.
+        let Some(id) = first.strip_prefix("id ") else {
+            return (!first.is_empty()).then(|| Record::new(first, Source::Any));
+        };
+        let mut record = Record::new(id.trim(), Source::Any);
+        for line in lines {
+            match line.trim().split_once(' ') {
+                Some(("source", "any")) => record.source = Source::Any,
+                Some(("source", ip)) => record.source = Source::Ip(ip.parse().ok()?),
+                Some(("token", rest)) => {
+                    let (hash, expires) = rest.split_once(' ')?;
+                    record.tokens.push((hash.into(), expires.parse().ok()?));
+                }
+                Some(("used", hash)) => record.used.push(hash.into()),
+                _ => return None,
+            }
+        }
+        Some(record)
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!("id {}\n", self.id);
+        match self.source {
+            Source::Any => text.push_str("source any\n"),
+            Source::Ip(ip) => text.push_str(&format!("source {ip}\n")),
+        }
+        for (hash, expires) in &self.tokens {
+            text.push_str(&format!("token {hash} {expires}\n"));
+        }
+        for hash in &self.used {
+            text.push_str(&format!("used {hash}\n"));
+        }
+        text
+    }
+
+    /// Every valid token but `kept` has worked once; remember them as used.
+    fn retire_all_but(&mut self, kept: Option<&str>) {
+        let (kept, gone): (Vec<_>, Vec<_>) = self.tokens.drain(..).partition(|(hash, _)| Some(hash.as_str()) == kept);
+        self.tokens = kept;
+        self.used.extend(gone.into_iter().map(|(hash, _)| hash));
+        if self.used.len() > USED_KEPT {
+            self.used.drain(..self.used.len() - USED_KEPT);
+        }
+    }
+}
 
 /// A client asking to be let in, waiting for someone at the proxy to approve it.
 #[derive(Debug, PartialEq, Clone)]
@@ -79,18 +185,21 @@ impl State {
         Ok(contents)
     }
 
-    /// Returns the secret; only its hash is stored.
-    pub fn invite(&self, name: &str, now: u64) -> io::Result<String> {
+    /// Returns the secret; only its hash is stored. `any_source`: the client's resume
+    /// token will work from any address, not only the one it joins from.
+    pub fn invite(&self, name: &str, any_source: bool, now: u64) -> io::Result<String> {
         check_name(name)?;
         let secret = BASE32_NOPAD.encode(&rand::random::<[u8; 16]>());
         let path = self.dir.join("invitations").join(hash(&secret));
-        write_private(&path, &format!("{name}\n{}\n", now + INVITATION_TTL))?;
+        let source = if any_source { "any" } else { "pinned" };
+        write_private(&path, &format!("{name}\n{}\n{source}\n", now + INVITATION_TTL))?;
         Ok(secret)
     }
 
-    /// The name an invitation was issued for, if it is valid. Using it, even
-    /// expired, removes it, so a secret works at most once.
-    pub fn redeem(&self, secret: &str, now: u64) -> Option<String> {
+    /// The name an invitation was issued for, and whether its token is for any
+    /// source, if it is valid. Using it, even expired, removes it, so a secret works
+    /// at most once.
+    pub fn redeem(&self, secret: &str, now: u64) -> Option<(String, bool)> {
         let path = self.dir.join("invitations").join(hash(secret.trim()));
         let claimed = path.with_extension(format!("used-{}", rand::random::<u64>()));
         // Of two connections racing with one secret, only one rename succeeds.
@@ -100,7 +209,8 @@ impl State {
         let text = text.ok()?;
         let mut lines = text.lines();
         let (name, expires) = (lines.next()?, lines.next()?.parse::<u64>().ok()?);
-        (now < expires && check_name(name).is_ok()).then(|| name.to_string())
+        let any_source = lines.next() == Some("any");
+        (now < expires && check_name(name).is_ok()).then(|| (name.to_string(), any_source))
     }
 
     /// Parks a request to join as `name` and returns its approval code; only the
@@ -125,8 +235,9 @@ impl State {
     }
 
     /// Lets the request with this code in: its client is joined under the name it asked
-    /// for, as if invited. Returns that name. A code works at most once.
-    pub fn approve(&self, code: &str, now: u64) -> io::Result<Option<String>> {
+    /// for, as if invited, with its token pinned to the address it asked from unless
+    /// `any_source`. Returns that name. A code works at most once.
+    pub fn approve(&self, code: &str, any_source: bool, now: u64) -> io::Result<Option<String>> {
         let path = self.dir.join("requests").join(hash(&normalize_code(code)));
         let claimed = path.with_extension(format!("approving-{}", rand::random::<u64>()));
         // Of two approvals racing with one code, only one rename succeeds.
@@ -139,7 +250,8 @@ impl State {
         if now >= request.expires {
             return Ok(None);
         }
-        self.record(&request.name, &request.id, now)?;
+        let from: IpAddr = request.from.parse::<std::net::SocketAddr>().map(|a| a.ip()).map_err(|e| io::Error::other(format!("{}: {e}", request.from)))?;
+        self.record(&request.name, &request.id, Source::pinned(from, any_source), now)?;
         Ok(Some(request.name))
     }
 
@@ -156,20 +268,75 @@ impl State {
         Ok(())
     }
 
-    /// Joins `id` as `name`, replacing whoever held that name before.
-    pub fn record(&self, name: &str, id: &str, now: u64) -> io::Result<()> {
+    /// Joins `id` as `name`, replacing whoever held that name before, with no token yet.
+    pub fn record(&self, name: &str, id: &str, source: Source, now: u64) -> io::Result<()> {
         check_name(name)?;
-        let path = self.client_path(name);
-        write_private(&path, &format!("{id}\n"))?;
-        fs::File::options().write(true).open(&path)?.set_modified(at(now))
+        self.save_record(name, &Record::new(id, source), now)
+    }
+
+    /// Hands `name` a new resume token, valid for TOKEN_TTL, and returns it. The
+    /// ones it holds stay valid until `token_saved`, in case this one is never saved.
+    pub fn issue_token(&self, name: &str, now: u64) -> io::Result<String> {
+        let mut record = self.load_record(name).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is not joined")))?;
+        let token = BASE32_NOPAD.encode(&rand::random::<[u8; 16]>());
+        // At most the one presented and the one before it wait for a confirmation.
+        if record.tokens.len() >= 2 {
+            let newest = record.tokens.last().map(|(hash, _)| hash.clone());
+            record.retire_all_but(newest.as_deref());
+        }
+        record.tokens.push((hash(&token), now + TOKEN_TTL));
+        self.save_record(name, &record, now)?;
+        Ok(token)
+    }
+
+    /// The client has the newest token on disk: every older one has done its work.
+    pub fn token_saved(&self, name: &str, now: u64) -> io::Result<()> {
+        let Some(mut record) = self.load_record(name) else { return Ok(()) };
+        let newest = record.tokens.last().map(|(hash, _)| hash.clone());
+        record.retire_all_but(newest.as_deref());
+        self.save_record(name, &record, now)
+    }
+
+    /// A new key presents a token. A valid one, in time and from the pinned address,
+    /// moves its client to that key and leaves only itself valid. A used one revokes
+    /// the client: it was copied, and whoever holds the copy must not stay a member.
+    pub fn redeem_token(&self, token: &str, from: IpAddr, id: &str, now: u64) -> io::Result<TokenOutcome> {
+        let wanted = hash(token.trim());
+        for name in self.client_names() {
+            let Some(mut record) = self.load_record(&name) else { continue };
+            if record.used.contains(&wanted) {
+                self.revoke(&name)?;
+                return Ok(TokenOutcome::Reused(name));
+            }
+            let Some(&(_, expires)) = record.tokens.iter().find(|(hash, _)| *hash == wanted) else { continue };
+            if now >= expires || !record.source.allows(from) {
+                return Ok(TokenOutcome::Refused);
+            }
+            record.id = id.into();
+            record.retire_all_but(Some(&wanted));
+            self.save_record(&name, &record, now)?;
+            return Ok(TokenOutcome::Accepted(name));
+        }
+        Ok(TokenOutcome::Refused)
     }
 
     pub fn lookup(&self, id: &str, now: u64) -> Option<String> {
-        let names = fs::read_dir(self.dir.join("clients")).ok()?;
-        names
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter(|name| check_name(name).is_ok())
-            .find(|name| self.current(name, now).as_deref() == Some(id))
+        self.client_names().into_iter().find(|name| self.current(name, now).as_deref() == Some(id))
+    }
+
+    fn client_names(&self) -> Vec<String> {
+        let Ok(names) = fs::read_dir(self.dir.join("clients")) else { return Vec::new() };
+        names.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).filter(|name| check_name(name).is_ok()).collect()
+    }
+
+    fn load_record(&self, name: &str) -> Option<Record> {
+        Record::parse(&fs::read_to_string(self.client_path(name)).ok()?)
+    }
+
+    fn save_record(&self, name: &str, record: &Record, now: u64) -> io::Result<()> {
+        let path = self.client_path(name);
+        write_private(&path, &record.render())?;
+        fs::File::options().write(true).open(&path)?.set_modified(at(now))
     }
 
     /// Whether `name` is still joined as `id`; if so, marks it as seen now.
@@ -191,14 +358,14 @@ impl State {
         }
     }
 
-    /// The id joined as `name`, unless it has not been seen for CLIENT_TTL.
+    /// The id joined as `name`, unless it has not been seen for CLIENT_TTL. A record
+    /// unseen for longer keeps its file: its token may still bring the client back.
     fn current(&self, name: &str, now: u64) -> Option<String> {
-        let path = self.client_path(name);
-        let seen = fs::metadata(&path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let seen = fs::metadata(self.client_path(name)).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
         if now >= seen + CLIENT_TTL {
             return None;
         }
-        Some(fs::read_to_string(path).ok()?.trim().to_string())
+        Some(self.load_record(name)?.id)
     }
 
     fn client_path(&self, name: &str) -> PathBuf {
@@ -284,11 +451,13 @@ pub(crate) mod tests {
     #[test]
     fn invitation_works_once_and_only_in_time() {
         let (state, dir) = temp_state();
-        let secret = state.invite("agent-mac", 1000).unwrap();
-        assert_eq!(state.redeem(&secret, 1001), Some("agent-mac".into()));
+        let secret = state.invite("agent-mac", false, 1000).unwrap();
+        assert_eq!(state.redeem(&secret, 1001), Some(("agent-mac".into(), false)));
         assert_eq!(state.redeem(&secret, 1002), None);
+        let roaming = state.invite("laptop", true, 1000).unwrap();
+        assert_eq!(state.redeem(&roaming, 1001), Some(("laptop".into(), true)));
 
-        let late = state.invite("agent-mac", 1000).unwrap();
+        let late = state.invite("agent-mac", false, 1000).unwrap();
         assert_eq!(state.redeem(&late, 1000 + INVITATION_TTL), None);
         assert_eq!(state.redeem(&late, 1001), None, "an expired attempt still uses it up");
         assert_eq!(state.redeem("made-up", 1001), None);
@@ -307,9 +476,10 @@ pub(crate) mod tests {
         assert!(!state.still_valid("agent-vm", "ID-1", 1001), "not joined until approved");
 
         let typed = code.to_ascii_lowercase().replace('-', " ");
-        assert_eq!(state.approve(&typed, 1001).unwrap(), Some("agent-vm".into()));
+        assert_eq!(state.approve(&typed, false, 1001).unwrap(), Some("agent-vm".into()));
         assert!(state.still_valid("agent-vm", "ID-1", 1001));
-        assert_eq!(state.approve(&code, 1002).unwrap(), None, "a code works once");
+        assert_eq!(state.load_record("agent-vm").unwrap().source, Source::Ip("192.168.64.5".parse().unwrap()), "pinned to where it asked from");
+        assert_eq!(state.approve(&code, false, 1002).unwrap(), None, "a code works once");
         assert!(state.requests(1002).is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -317,17 +487,17 @@ pub(crate) mod tests {
     #[test]
     fn requests_expire_are_forgotten_and_do_not_survive_a_restart() {
         let (state, dir) = temp_state();
-        let late = state.request("a", "ID-1", "x", 1000).unwrap();
+        let late = state.request("a", "ID-1", "10.0.0.1:1", 1000).unwrap();
         assert!(state.requests(1000 + REQUEST_TTL).is_empty(), "expired ones are not listed");
-        assert_eq!(state.approve(&late, 1000 + REQUEST_TTL).unwrap(), None);
+        assert_eq!(state.approve(&late, false, 1000 + REQUEST_TTL).unwrap(), None);
         assert!(!state.still_valid("a", "ID-1", 1000 + REQUEST_TTL));
-        assert_eq!(state.approve("MADE-UP00-CODE-HERE", 1000).unwrap(), None);
+        assert_eq!(state.approve("MADE-UP00-CODE-HERE", false, 1000).unwrap(), None);
 
-        let gone = state.request("b", "ID-2", "x", 1000).unwrap();
+        let gone = state.request("b", "ID-2", "10.0.0.1:2", 1000).unwrap();
         state.forget_request(&gone);
-        assert_eq!(state.approve(&gone, 1001).unwrap(), None, "its connection ended");
+        assert_eq!(state.approve(&gone, false, 1001).unwrap(), None, "its connection ended");
 
-        state.request("c", "ID-3", "x", 1000).unwrap();
+        state.request("c", "ID-3", "10.0.0.1:3", 1000).unwrap();
         state.clear_requests().unwrap();
         assert!(state.requests(1000).is_empty());
         assert!(State::open(&dir).is_ok());
@@ -337,7 +507,7 @@ pub(crate) mod tests {
     #[test]
     fn records_expire_after_a_day_unseen_and_seeing_refreshes() {
         let (state, dir) = temp_state();
-        state.record("a", "ID-1", 1000).unwrap();
+        state.record("a", "ID-1", Source::Any, 1000).unwrap();
         assert_eq!(state.lookup("ID-1", 1000 + CLIENT_TTL - 1), Some("a".into()));
         assert_eq!(state.lookup("ID-1", 1000 + CLIENT_TTL), None);
         assert!(state.still_valid("a", "ID-1", 1000 + CLIENT_TTL - 1));
@@ -350,8 +520,8 @@ pub(crate) mod tests {
     #[test]
     fn joining_again_replaces_and_revoke_removes() {
         let (state, dir) = temp_state();
-        state.record("a", "OLD", 1000).unwrap();
-        state.record("a", "NEW", 1000).unwrap();
+        state.record("a", "OLD", Source::Any, 1000).unwrap();
+        state.record("a", "NEW", Source::Any, 1000).unwrap();
         assert!(!state.still_valid("a", "OLD", 1000));
         assert!(state.still_valid("a", "NEW", 1000));
         assert!(state.revoke("a").unwrap());
@@ -360,6 +530,82 @@ pub(crate) mod tests {
         assert!(!state.still_valid("a", "NEW", 1000), "seeing must not bring a revoked record back");
         assert_eq!(state.lookup("NEW", 1000), None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 64, 5));
+    const ELSEWHERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 9));
+
+    #[test]
+    fn a_token_brings_a_new_key_back_once_and_is_then_rotated() {
+        let (state, dir) = temp_state();
+        state.record("vm", "KEY-1", Source::Ip(HERE), 1000).unwrap();
+        let t1 = state.issue_token("vm", 1000).unwrap();
+        state.token_saved("vm", 1000).unwrap();
+        assert_eq!(state.lookup("KEY-2", 1001), None, "the token has not been presented yet");
+
+        // After a reboot, with a new key, long after the key would have expired.
+        let later = 1000 + CLIENT_TTL + 100;
+        assert_eq!(state.redeem_token(&t1, HERE, "KEY-2", later).unwrap(), TokenOutcome::Accepted("vm".into()));
+        assert_eq!(state.lookup("KEY-2", later), Some("vm".into()));
+        assert!(!state.still_valid("vm", "KEY-1", later), "the old key is gone");
+        let t2 = state.issue_token("vm", later).unwrap();
+        state.token_saved("vm", later).unwrap();
+
+        assert_eq!(state.redeem_token(&t1, HERE, "KEY-3", later + 1).unwrap(), TokenOutcome::Reused("vm".into()), "a copy of the old token");
+        assert_eq!(state.lookup("KEY-2", later + 1), None, "the client is revoked");
+        assert_eq!(state.redeem_token(&t2, HERE, "KEY-3", later + 2).unwrap(), TokenOutcome::Refused, "revoked, so its tokens are gone too");
+        assert_eq!(state.redeem_token("MADE-UP", HERE, "KEY-3", later + 2).unwrap(), TokenOutcome::Refused);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_token_is_refused_from_elsewhere_and_after_thirty_days() {
+        let (state, dir) = temp_state();
+        state.record("vm", "KEY-1", Source::Ip(HERE), 1000).unwrap();
+        let pinned = state.issue_token("vm", 1000).unwrap();
+        state.token_saved("vm", 1000).unwrap();
+        assert_eq!(state.redeem_token(&pinned, ELSEWHERE, "KEY-2", 1001).unwrap(), TokenOutcome::Refused);
+        assert_eq!(state.redeem_token(&pinned, HERE, "KEY-2", 1000 + TOKEN_TTL).unwrap(), TokenOutcome::Refused, "expired");
+        assert_eq!(state.redeem_token(&pinned, HERE, "KEY-2", 1000 + TOKEN_TTL - 1).unwrap(), TokenOutcome::Accepted("vm".into()), "still in time, still valid: a refusal did not use it up");
+
+        state.record("laptop", "KEY-9", Source::Any, 1000).unwrap();
+        let roaming = state.issue_token("laptop", 1000).unwrap();
+        state.token_saved("laptop", 1000).unwrap();
+        assert_eq!(state.redeem_token(&roaming, ELSEWHERE, "KEY-10", 1001).unwrap(), TokenOutcome::Accepted("laptop".into()));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The client may crash between receiving a token and saving it: the one it holds
+    /// keeps working until it confirms, and only then is it a reuse to present it.
+    #[test]
+    fn the_previous_token_works_until_the_new_one_is_confirmed_saved() {
+        let (state, dir) = temp_state();
+        state.record("vm", "KEY-1", Source::Any, 1000).unwrap();
+        let t1 = state.issue_token("vm", 1000).unwrap();
+        state.token_saved("vm", 1000).unwrap();
+        assert_eq!(state.redeem_token(&t1, HERE, "KEY-2", 2000).unwrap(), TokenOutcome::Accepted("vm".into()));
+        let t2 = state.issue_token("vm", 2000).unwrap();
+        // No token_saved: the client died before writing t2.
+        assert_eq!(state.redeem_token(&t1, HERE, "KEY-3", 3000).unwrap(), TokenOutcome::Accepted("vm".into()), "t1 is still good");
+        let t3 = state.issue_token("vm", 3000).unwrap();
+        state.token_saved("vm", 3000).unwrap();
+        assert_eq!(state.redeem_token(&t2, HERE, "KEY-4", 4000).unwrap(), TokenOutcome::Reused("vm".into()), "t2 was superseded");
+        assert_eq!(state.redeem_token(&t3, HERE, "KEY-4", 4001).unwrap(), TokenOutcome::Refused, "revoked with the rest");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_in_the_first_format_still_read_and_render_in_the_new_one() {
+        let old = Record::parse("SOME-ID\n").unwrap();
+        assert_eq!(old, Record { id: "SOME-ID".into(), source: Source::Any, tokens: vec![], used: vec![] });
+        let mut record = Record::new("ID", Source::Ip(HERE));
+        record.tokens.push(("h1".into(), 5));
+        record.used.push("h0".into());
+        let text = record.render();
+        assert_eq!(text, "id ID\nsource 192.168.64.5\ntoken h1 5\nused h0\n");
+        assert_eq!(Record::parse(&text).unwrap(), record);
+        assert!(Record::parse("id X\nbogus line\n").is_none());
+        assert!(Record::parse("").is_none());
     }
 
     #[test]
