@@ -58,7 +58,7 @@ struct Place<'a>(&'a AtomicUsize);
 
 impl<'a> Place<'a> {
     fn take(count: &'a AtomicUsize) -> Option<Self> {
-        let taken = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_REQUESTS).then_some(n + 1));
+        let taken = count.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_REQUESTS).then_some(n + 1));
         taken.ok().map(|_| Place(count))
     }
 }
